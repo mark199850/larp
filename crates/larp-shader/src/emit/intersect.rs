@@ -83,6 +83,9 @@ impl<'a> Lower<'a> {
             return Err("a ray-tracing node test's result");
         };
         let site = (b, i);
+        if !super::host_ray_queries() {
+            return self.bvh_nothing(inst, b, i, dst, &regs);
+        }
         let nodes = self
             .x
             .res
@@ -211,6 +214,40 @@ impl<'a> Lower<'a> {
         }
         let results = self.end_guarded(gate, &results);
         for (k, &r) in results.iter().enumerate() {
+            self.write(inst, Reg::V(dst + k as u8), r, guard);
+        }
+        Ok(())
+    }
+
+    /// The node test on a host without ray queries (`super::set_host_ray_queries`), where
+    /// nothing builds the title's structures: no node is read, and the ray enters no box
+    /// ([`bvh::NONE`] in every dword, the walk has no child to go to and ends) and hits no
+    /// triangle ([`bvh::MISS`]), by the pointer's kind bits alone. The walk then leaves at
+    /// its first node with nothing committed, as on a Linux RDNA 1 card whose driver answers
+    /// every node test with no child. Every dword is written, under the instruction's guard.
+    fn bvh_nothing(
+        &mut self,
+        inst: &Inst,
+        b: usize,
+        i: usize,
+        dst: u8,
+        regs: &[u8],
+    ) -> Result<(), Why> {
+        let guard = self.guard(b, i)?;
+        let first = regs
+            .first()
+            .copied()
+            .ok_or("a ray-tracing node test's operands")?;
+        let v = inst.read(Reg::V(first)).ok_or("an unread operand")?;
+        let pointer = self.i32_of(v)?;
+        let c = self.cur;
+        let (k4, k6) = (self.s.m.i32(4), self.s.m.i32(6));
+        let pair = self.s.m.bin(c, Bin::And, pointer, k6);
+        let is_box = self.s.m.cmp(c, pred::EQ, pair, k4);
+        let none = self.s.m.i32(bvh::NONE);
+        for (k, miss) in bvh::MISS.iter().enumerate() {
+            let miss = self.s.m.i32(miss.to_bits());
+            let r = self.s.m.select(self.cur, is_box, none, miss);
             self.write(inst, Reg::V(dst + k as u8), r, guard);
         }
         Ok(())

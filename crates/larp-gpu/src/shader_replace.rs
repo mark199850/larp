@@ -161,6 +161,8 @@ static REFUSED: AtomicU64 = AtomicU64::new(0);
 static UNTRANSLATED: AtomicU64 = AtomicU64::new(0);
 /// Programs replaced without a translation (an interface from the layout and the file).
 static WITHOUT: AtomicU64 = AtomicU64::new(0);
+/// Uses of replacements that trace rays skipped on a host without inline ray queries.
+static NO_RAY_QUERIES: AtomicU64 = AtomicU64::new(0);
 
 /// The programs whose replacement in use picks structures from the view heap, by hash.
 static HEAP: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
@@ -673,11 +675,44 @@ fn with_views(host: &HostShader, views: &[View]) -> Result<HostShader, String> {
     Ok(with)
 }
 
+/// Whether a replacement traces rays: it binds a ray-tracing structure, or declares
+/// structure views (`.views`) or structures it picks from the view heap (`heap`).
+fn traces(file: &File) -> bool {
+    !file.views.is_empty() || file.heap || file.bindings.iter().any(|b| b.structure)
+}
+
+/// On a host without inline ray queries (`larp_shader::emit::host_ray_queries`), a
+/// replacement that traces makes no pipeline (its `RayQuery` code needs ray-tracing tier 1.1),
+/// and nothing builds the structures it would trace: it is not used, and the translation,
+/// whose rays find nothing there, runs instead. Said once per program.
+fn skip_without_ray_queries(hash: &str, stage: &str, file: &File) -> bool {
+    if larp_shader::emit::host_ray_queries() || !traces(file) {
+        return false;
+    }
+    NO_RAY_QUERIES.fetch_add(1, Relaxed);
+    static SAID: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+    let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
+    if !said.iter().any(|h| h == hash) {
+        said.push(hash.to_owned());
+        tracing::info!(
+            hash,
+            stage,
+            file = %file.path.display(),
+            "shader replacement not used: it traces rays and the host GPU has no inline ray queries; the translation \
+             (whose rays find nothing) is used"
+        );
+    }
+    true
+}
+
 /// Puts the replacement for program `hash` of `stage`, if the folder has a
 /// usable one, in place of `host`'s code, with the structure views it
 /// declares added to the interface. The file's path when it did.
 pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static Path> {
     let file = file(hash, stage)?;
+    if skip_without_ray_queries(hash, stage, file) {
+        return None;
+    }
     let with = match with_views(host, &file.views) {
         Ok(with) => with,
         Err(why) => {
@@ -787,6 +822,9 @@ pub fn untranslated(hash: &str, stage: &str) {
 /// kind.
 pub fn without_translation(hash: &str, stage: &str, native: &NativeProgram) -> Option<HostShader> {
     let file = file(hash, stage)?;
+    if skip_without_ray_queries(hash, stage, file) {
+        return None;
+    }
     let f = file.interface.as_ref()?;
     let refuse = |why: String| {
         REFUSED.fetch_add(1, Relaxed);
@@ -897,13 +935,15 @@ pub fn counts() -> [u64; 3] {
 pub(crate) fn report() {
     let [replaced, refused, untranslated] = counts();
     let without_translation = WITHOUT.load(Relaxed);
+    let no_ray_queries = NO_RAY_QUERIES.load(Relaxed);
     tracing::debug!(
         replaced,
         without_translation,
         refused,
         untranslated,
+        no_ray_queries,
         "shader replacements since the start: programs replaced, of which without a translation (an interface \
          from the layout), files refused (when the folder was read or at the program's first use), files for \
-         programs that do not translate"
+         programs that do not translate, uses skipped because they trace rays on a host without ray queries"
     );
 }

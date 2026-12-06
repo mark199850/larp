@@ -1866,6 +1866,37 @@ fn create() -> windows::core::Result<Host> {
             );
             larp_shader::emit::set_host_max_wave(effective_wave);
         }
+        // Whether the GPU runs inline ray queries (tier 1.1), before any shader is translated:
+        // without them (AMD RDNA 1, RX 5000) a translation or replacement with `RayQuery` code
+        // makes no pipeline, and the passes that trace were dropped, which blanked the lit
+        // scene near the camera. Their walks are kept and find nothing instead
+        // (`larp_shader::emit::set_host_ray_queries`, `crate::shader_replace`).
+        let mut o5 = D3D12_FEATURE_DATA_D3D12_OPTIONS5::default();
+        let rt_tier = if device
+            .CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS5, (&raw mut o5).cast(), size_of_val(&o5) as u32)
+            .is_ok()
+        {
+            o5.RaytracingTier.0
+        } else {
+            0
+        };
+        // `LARP_RAY_QUERIES=0` takes the same path on a GPU that has them (to compare, or to
+        // bisect a ray-tracing fault).
+        let forced_off = std::env::var("LARP_RAY_QUERIES").is_ok_and(|v| v.trim() == "0");
+        let ray_queries = rt_tier >= D3D12_RAYTRACING_TIER_1_1.0 && !forced_off;
+        larp_shader::emit::set_host_ray_queries(ray_queries);
+        if forced_off {
+            tracing::warn!("host device: inline ray queries switched off (LARP_RAY_QUERIES=0): the title's rays find nothing");
+        } else if ray_queries {
+            tracing::info!(tier = format_args!("{}.{}", rt_tier / 10, rt_tier % 10), "host device: inline ray queries");
+        } else {
+            tracing::warn!(
+                tier = format_args!("{}.{}", rt_tier / 10, rt_tier % 10),
+                "host device: no inline ray queries (ray-tracing tier below 1.1, e.g. AMD RX 5000 / RDNA 1): the \
+                 title's rays are translated to find nothing (no ray-traced shadows, reflections or bounce light), \
+                 and replacement shaders that trace are not used"
+            );
+        }
         let messages = debug
             .then(|| device.cast::<ID3D12InfoQueue>().ok())
             .flatten();

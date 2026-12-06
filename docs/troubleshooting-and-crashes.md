@@ -125,6 +125,11 @@ Match the **`+0x...`** offset after `dll` to the table below:
   - *(Note: if the caller icon or subtitles shimmer/flicker while FSR Frame Generation is enabled, try toggling **Frame Generation: Off** in `F10`.)*
 - **Windows Defender Flagging `larp.exe` / `larp.zip`:**
   - False positive: `larp.exe` is an unsigned Rust compatibility layer that maps and patches an Xbox PE executable in memory, which triggers generic heuristic detections. Full GPL-3.0 source is in this repository if you prefer to audit and run `cargo build --release -p larp` yourself.
+- **AMD RX 5000 (RDNA 1: RX 5500 / 5600 / 5700 / 5700 XT) — Only the Distant City Shows, the Scene Near the Camera Is Blank / Black / White:**
+  - RDNA 1 has no hardware ray tracing on Windows (D3D12 ray-tracing tier 0) and no mesh shaders. Older builds still translated the title's ray-traced passes (shadows, bounce light, reflections) as D3D12 ray queries; those pipelines cannot be made on RDNA 1, so the passes were dropped, the likely reason the lit scene near the camera came out blank while the far city (lit without rays) showed. The local-light shadow tracers (`CS_TraceShadowRays_*`) have no translation at all and still do not run on RDNA 1.
+  - Current builds detect it at start (`play.log`: `host device: no inline ray queries`) and translate the rays to find nothing instead, as the Linux RDNA 1 setup does: the scene renders, without ray-traced shadows, reflections and bounce light (indoors can look flatter or brighter than on an RT card).
+  - The first start after updating recompiles shaders (the cache key changed). Delete nothing; just wait for the counter.
+  - Still blank? Attach `zip-logs` and say which zip you run. The lines we need: `host device: no inline ray queries`, `host device: mesh shaders`, and the first `refused` / `dropped` lines. Terrain and some meshlet geometry use mesh shaders, which RDNA 1 also lacks, so some ground or objects may still be missing.
 - **GTX 10-Series (Pascal, e.g., GTX 1080 Ti) / Older GPUs Without DXR or Mesh Shaders:**
   - The game heavily uses DirectX 12 Ultimate features (Shader Model 6.6, hardware ray tracing / DXR, tiled resources). Cards without DXR / SM 6.6 (GTX 10-series, GTX 16-series) are not supported by Larp's GPU layer.
 - **Linux / Proton (`vkd3d-proton`):**

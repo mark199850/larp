@@ -2004,6 +2004,40 @@ pub fn set_host_max_wave(lanes: u32) {
     HOST_MAX_WAVE.store(lanes, std::sync::atomic::Ordering::Relaxed);
 }
 
+/// Whether the host GPU runs inline ray queries (D3D12 ray-tracing tier 1.1); see
+/// [`set_host_ray_queries`]. True until the host says otherwise, so an offline translation
+/// is the one a ray-tracing host gets.
+static HOST_RAY_QUERIES: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
+/// The host GPU's answer to whether it runs inline ray queries (D3D12 ray-tracing tier 1.1).
+///
+/// Without them (AMD RDNA 1, RX 5000; GTX 10 and 16) a program with `RayQuery` code makes
+/// no pipeline, and the layer builds no host structures, so nothing would trace them anyway:
+/// the listed walks keep their console code instead of becoming host queries
+/// ([`super::sites`]), and every ray-tracing node test answers that the ray enters no box and
+/// hits no triangle ([`host_ray_queries`]). The title's rays then find nothing: shadow rays
+/// reach the light, the rest see the sky, as on a Linux RDNA 1 card whose driver has no node
+/// test. Before this the passes that trace were dropped and left their images unwritten,
+/// which blanked the lit scene near the camera.
+pub fn set_host_ray_queries(on: bool) {
+    HOST_RAY_QUERIES.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// See [`set_host_ray_queries`].
+pub fn host_ray_queries() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_RAY_QUERIES.get() {
+        return on;
+    }
+    HOST_RAY_QUERIES.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// A test's choice for [`host_ray_queries`], for its thread only.
+    pub(super) static TEST_RAY_QUERIES: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
 thread_local! {
     /// See [`take_needs`].
     static NEEDS: std::cell::RefCell<Vec<usize>> = const { std::cell::RefCell::new(Vec::new()) };

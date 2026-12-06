@@ -101,6 +101,9 @@ mod bitcode;
 /// Typed buffer accesses run on the host GPU (normalized codes, d16 data).
 #[cfg(test)]
 mod buffer_tests;
+/// The node test on a host without ray queries.
+#[cfg(test)]
+mod intersect_tests;
 pub(crate) mod by_hash;
 pub use by_hash::{code_key, rules_for};
 pub mod sites;
@@ -123,7 +126,9 @@ use crate::native::{HwStage, NativeProgram, RootType};
 use crate::{ShaderError, io, ir, resource, structure};
 
 pub use sampler::StaticSampler;
-pub use lower::{bvh_fences_enabled, host_uses_wave32, set_host_amd, set_host_max_wave};
+pub use lower::{
+    bvh_fences_enabled, host_ray_queries, host_uses_wave32, set_host_amd, set_host_max_wave, set_host_ray_queries,
+};
 pub use rect::rect_list_gs;
 pub use shader::{
     BYTES_IN_HEAP, CONSTANTS_IN_HEAP, CONSTANTS_REACH, MEMORY_FAULTS, MEMORY_PAGES, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEMORY, SLOT_SHIFTS, SLOT_STRIDES,
@@ -391,8 +396,17 @@ pub fn translate(container: &[u8]) -> Result<HostShader, ShaderError> {
     let native = translated_program(&c)?;
     let p = crate::spill::build(&native)?;
     // Host ray queries in place of listed structure walks ([`sites`]); as before if that
-    // form does not translate.
-    if let Some(q) = sites::substituted(&c, &native, &p) {
+    // form does not translate, or if the host runs no ray queries (its pipeline would not
+    // be made: `set_host_ray_queries`).
+    if !host_ray_queries() {
+        let hash = by_hash::hash(&c);
+        if sites::listed(hash) {
+            sites::note(
+                hash,
+                "translated with its walks: the host GPU runs no ray queries, its node tests find nothing",
+            );
+        }
+    } else if let Some(q) = sites::substituted(&c, &native, &p) {
         match translate_built(&c, &native, &q) {
             Ok(shader) => return Ok(shader),
             Err(e) => sites::note(by_hash::hash(&c), &format!("translated with its walks: {e}")),

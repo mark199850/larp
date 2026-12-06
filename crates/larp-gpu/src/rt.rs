@@ -202,10 +202,19 @@ fn ready() -> Option<&'static Ready> {
         .get_or_init(|| {
             let r = make_ready();
             if r.is_none() {
-                tracing::warn!(
-                    "host ray tracing: off, the title's build, rehydrate and copy calls make no structures, and the \
-                     dispatches of the programs translated with host queries are dropped"
-                );
+                if larp_shader::emit::host_ray_queries() {
+                    tracing::warn!(
+                        "host ray tracing: off, the title's build, rehydrate and copy calls make no structures, and \
+                         the dispatches of the programs translated with host queries are dropped"
+                    );
+                } else {
+                    // (no program is translated with host queries on such a host: their walks are
+                    // kept and their node tests find nothing, `set_host_ray_queries`)
+                    tracing::warn!(
+                        "host ray tracing: off (no inline ray queries on this GPU), the title's build, rehydrate and \
+                         copy calls make no structures, and its rays find nothing"
+                    );
+                }
             }
             r
         })
@@ -234,6 +243,10 @@ fn make_ready() -> Option<Ready> {
     tracing::info!(tier = format_args!("{}.{}", tier / 10, tier % 10), "host ray tracing: the device's ray-tracing tier");
     if tier < D3D12_RAYTRACING_TIER_1_1.0 {
         tracing::warn!("host ray tracing: needs tier 1.1 (inline ray queries, the tier-1.1 vertex formats)");
+        return None;
+    }
+    if !larp_shader::emit::host_ray_queries() {
+        // (`LARP_RAY_QUERIES=0`: no program traces a host structure, so none is built)
         return None;
     }
     let device = host.device.cast::<ID3D12Device5>().ok()?;

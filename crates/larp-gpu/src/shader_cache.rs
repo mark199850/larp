@@ -82,6 +82,12 @@ fn build() -> &'static [u8; 32] {
             u8::from(larp_shader::emit::loop_exit()),
             u8::from(larp_shader::emit::join_edges()),
         ]);
+        // And whether it runs inline ray queries: without them the walks are kept and their
+        // node tests find nothing (`set_host_ray_queries`), a translation of its own. Only
+        // written when off, so a ray-tracing host keeps the cache it has.
+        if !larp_shader::emit::host_ray_queries() {
+            hash.update(b"no ray queries");
+        }
         // So are the switches a translation reads: without them here a
         // run with a translator switch set is served the translations an
         // earlier run of the same executable cached with the switch unset.
