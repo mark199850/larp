@@ -1908,6 +1908,60 @@ pub(crate) fn counters() -> Option<u64> {
     made().map(|r| unsafe { r.counts.GetGPUVirtualAddress() })
 }
 
+/// `LARP_RT_WALKS` on a host without inline ray queries (`larp_shader::emit::host_ray_queries`,
+/// AMD RX 5000 / RDNA 1): which of the title's structure walks run, their node tests finding
+/// nothing. Unset: the walks of listed programs ([`walks_bound`]; on other hosts translated
+/// with ray queries) are dropped, as before such hosts kept them, and the other walks run. On
+/// an RX 5700 the device hung within seconds of the listed walks first running, in both
+/// reports (the sunset cut scene and the first gameplay frames; 2026-12-06), and never before.
+/// `1` runs all of them; `0` drops the others as well.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum NoQueryWalks {
+    All,
+    Unlisted,
+    None,
+}
+
+fn no_query_walks() -> NoQueryWalks {
+    static MODE: OnceLock<NoQueryWalks> = OnceLock::new();
+    *MODE.get_or_init(|| match std::env::var("LARP_RT_WALKS").ok().as_deref().map(str::trim) {
+        Some("1") => NoQueryWalks::All,
+        Some("0") => NoQueryWalks::None,
+        _ => NoQueryWalks::Unlisted,
+    })
+}
+
+/// Whether a dispatch of program `hash`, which walks the title's structures (`listed`: by the
+/// sites table), is dropped on this host ([`no_query_walks`]). Said once a program.
+pub(crate) fn walk_dropped(hash: &str, listed: bool) -> bool {
+    if larp_shader::emit::host_ray_queries() {
+        return false;
+    }
+    let dropped = match no_query_walks() {
+        NoQueryWalks::All => false,
+        NoQueryWalks::Unlisted => listed,
+        NoQueryWalks::None => true,
+    };
+    if dropped {
+        WALKS_DROPPED.fetch_add(1, Ordering::Relaxed);
+        static SAID: Mutex<Vec<String>> = Mutex::new(Vec::new());
+        let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
+        if !said.iter().any(|h| h == hash) {
+            said.push(hash.to_owned());
+            tracing::warn!(
+                hash,
+                listed,
+                "host ray tracing: a program that walks the title's structures is not run on this GPU (no inline ray \
+                 queries; LARP_RT_WALKS=1 runs it): its dispatches are dropped"
+            );
+        }
+    }
+    dropped
+}
+
+/// Dispatches [`walk_dropped`] dropped since the start.
+pub(crate) static WALKS_DROPPED: AtomicU64 = AtomicU64::new(0);
+
 /// A listed program bound with its walks (its translation without queries).
 pub(crate) fn walks_bound(hash: &str) {
     count(hash, P_WALKS_BOUND);

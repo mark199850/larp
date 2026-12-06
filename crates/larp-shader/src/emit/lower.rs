@@ -2077,9 +2077,27 @@ pub fn passed_barycentrics() -> bool {
     PASSED_BARY.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+/// The semantic of the corners' values of an attribute the pixel shader reads per vertex
+/// (`GetAttributeAtVertex` needs host barycentrics too), which the geometry stage passes
+/// as constant inputs with the barycentrics: one element a corner, at the source element's
+/// columns, in a row of its own that no other input has. Its semantic index names the
+/// source ([`vertex_value_index`]).
+pub const VTX_NAME: &str = "LARPVTX";
+
+/// The semantic index of corner `k`'s value of the element at `row`, `col`.
+pub fn vertex_value_index(row: u32, col: u8, k: u8) -> u32 {
+    (row * 4 + u32::from(col)) * 4 + u32::from(k)
+}
+
+/// The source of a [`VTX_NAME`] element: row, column, corner.
+pub fn vertex_value_source(index: u32) -> (u32, u8, u8) {
+    (index / 16, ((index / 4) % 4) as u8, (index % 4) as u8)
+}
+
 /// `LARP_BARY_FLAT=1` (with passed barycentrics): a per-vertex attribute read
 /// (`GetAttributeAtVertex`) gives the provoking vertex's value, flat across the triangle,
-/// instead of refusing the pixel shader; the intrinsic needs host barycentrics too.
+/// instead of the corner's value passed in a [`VTX_NAME`] input. Without it a read that
+/// cannot be passed so (16-bit, or no row left below [`BARY_ROW`]) is flat as well.
 pub fn bary_flat() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("LARP_BARY_FLAT").is_some_and(|v| v == "1"))
@@ -12694,6 +12712,46 @@ impl<'a> Lower<'a> {
         Ok(())
     }
 
+    /// Corner `k`'s value of channel `col` of input element `id`, from its [`VTX_NAME`]
+    /// element (made in the lowest row no input has), as a float; `None` where it cannot be
+    /// passed so.
+    fn passed_vertex_value(&mut self, id: usize, col: u8, k: u8) -> Option<V> {
+        let src = self.s.inputs[id].clone();
+        let row = src.row?;
+        if src.half || src.comp == 1 || src.kind != 0 || k > 2 {
+            return None;
+        }
+        let index = vertex_value_index(row, src.col, k);
+        let at = match self
+            .s
+            .inputs
+            .iter()
+            .position(|e| e.name == VTX_NAME && e.index == index)
+        {
+            Some(at) => at,
+            None => {
+                let free = (0..BARY_ROW).find(|&r| !self.s.inputs.iter().any(|e| e.row == Some(r)))?;
+                self.s.inputs.push(SigElement {
+                    name: VTX_NAME.into(),
+                    index,
+                    kind: 0,
+                    comp: src.comp,
+                    interp: 1,
+                    row: Some(free),
+                    col: src.col,
+                    cols: src.cols,
+                    usage: 0,
+                    half: false,
+                });
+                self.s.inputs.len() - 1
+            }
+        };
+        let Val::I32(bits) = self.load_any_input(at, col) else {
+            return None;
+        };
+        Some(self.s.m.cast(self.s.entry, Cast::Bitcast, bits, self.s.t.f32))
+    }
+
     /// Whether the program reads attribute row `row` per vertex (an
     /// interpolation with computed barycentrics, or P10 or P20): then its
     /// element is declared constant and read with `attributeAtVertex`.
@@ -12758,10 +12816,13 @@ impl<'a> Lower<'a> {
     /// of a constant input element's channel, as a float.
     fn vertex_input(&mut self, id: usize, col: u8, k: u8) -> Result<V, Why> {
         if passed_barycentrics() {
-            // `GetAttributeAtVertex` needs host barycentrics like `SV_Barycentrics`; the
-            // other vertices' values do not reach the pixel shader.
-            if !bary_flat() {
-                return Err("a per-vertex attribute read without host barycentrics (LARP_BARY_FLAT=1: flat)");
+            // `GetAttributeAtVertex` needs host barycentrics like `SV_Barycentrics`: the
+            // corner's value comes from the geometry stage, or, where it cannot, the
+            // provoking vertex's (the element's own value, flat).
+            if !bary_flat()
+                && let Some(v) = self.passed_vertex_value(id, col, k)
+            {
+                return Ok(v);
             }
             let Val::I32(bits) = self.load_any_input(id, col) else {
                 return Err("an input");

@@ -13,7 +13,7 @@
 
 use super::bitcode::{Attr, Term};
 use super::container::SigElement;
-use super::lower::{BARY_NAME, BARY_ROW};
+use super::lower::{BARY_NAME, BARY_ROW, VTX_NAME, vertex_value_source};
 use super::shader::{Geometry, Shader};
 use crate::ShaderError;
 use crate::dxbc::{Container, FourCC};
@@ -26,7 +26,7 @@ pub fn reads_passed_barycentrics(ps: &[u8]) -> bool {
             c.part(FourCC::ISG1)
                 .and_then(|p| super::signature(p.data).ok())
         })
-        .is_some_and(|ins| ins.iter().any(|e| e.name == BARY_NAME))
+        .is_some_and(|ins| ins.iter().any(|e| e.name == BARY_NAME || e.name == VTX_NAME))
 }
 
 /// The geometry shader between vertex shader `vs` and pixel shader `ps`
@@ -40,6 +40,11 @@ pub fn barycentric_gs(vs: &[u8], ps: &[u8]) -> Result<Vec<u8>, ShaderError> {
         }
     };
     build(sig(vs, FourCC::OSG1)?, &sig(ps, FourCC::ISG1)?)
+}
+
+#[cfg(test)]
+pub(super) fn build_for_tests(outputs: Vec<SigElement>, ps_inputs: &[SigElement]) -> Result<Vec<u8>, ShaderError> {
+    build(outputs, ps_inputs)
 }
 
 fn build(mut outputs: Vec<SigElement>, ps_inputs: &[SigElement]) -> Result<Vec<u8>, ShaderError> {
@@ -64,7 +69,40 @@ fn build(mut outputs: Vec<SigElement>, ps_inputs: &[SigElement]) -> Result<Vec<u
         };
         e.usage = (1 << e.cols) - 1;
     }
-    let scalars: u32 = outputs.iter().map(|e| u32::from(e.cols)).sum::<u32>() + 6 + 1;
+    // The corners' values the pixel shader reads per vertex ([`VTX_NAME`]): each from the
+    // vertex output that holds its source's columns, in a row the pixel shader gave it.
+    let mut corners = Vec::new();
+    for e in ps_inputs.iter().filter(|e| e.name == VTX_NAME) {
+        let (row, col, k) = vertex_value_source(e.index);
+        let source = outputs
+            .iter()
+            .position(|o| o.row == Some(row) && o.col <= col && col + e.cols <= o.col + o.cols)
+            .ok_or_else(|| unsupported("a per-vertex pixel input no vertex output holds"))?;
+        if e.row.is_none_or(|r| r >= BARY_ROW) || k > 2 || (e.comp == 9) != (outputs[source].comp == 9) {
+            return Err(unsupported("a per-vertex pixel input the geometry stage cannot pass"));
+        }
+        let element = SigElement {
+            interp: 1,
+            usage: (1 << e.cols) - 1,
+            ..e.clone()
+        };
+        corners.push((source, col - outputs[source].col, k, element));
+    }
+    // Vertex outputs in a row the corners' values take: left out where the pixel shader does
+    // not read them (it gave those rows to the values as free of its inputs).
+    let taken = |o: &SigElement| corners.iter().any(|c| c.3.row == o.row);
+    let mut kept = Vec::new();
+    for (id, o) in outputs.iter().enumerate() {
+        if !taken(o) {
+            kept.push(id);
+        } else if o.kind != 0 || ps_inputs.iter().any(|e| e.name == o.name && e.index == o.index) {
+            return Err(unsupported("a vertex output in the row of a per-vertex pixel input"));
+        }
+    }
+    let scalars: u32 = kept.iter().map(|&id| u32::from(outputs[id].cols)).sum::<u32>()
+        + corners.iter().map(|c| u32::from(c.3.cols)).sum::<u32>()
+        + 6
+        + 1;
     if scalars * 3 > 1024 {
         return Err(unsupported(
             "a vertex shader with more outputs than a geometry shader passes",
@@ -73,6 +111,7 @@ fn build(mut outputs: Vec<SigElement>, ps_inputs: &[SigElement]) -> Result<Vec<u
     let mut s = Shader::new(false);
     s.geometry = Some(Geometry { max_vertices: 3 });
     s.inputs = outputs.clone();
+    let mut outputs: Vec<SigElement> = kept.iter().map(|&id| outputs[id].clone()).collect();
     let passed = outputs.len();
     for (n, interp) in [(0u32, 2u8), (1, 4)] {
         outputs.push(SigElement {
@@ -109,8 +148,30 @@ fn build(mut outputs: Vec<SigElement>, ps_inputs: &[SigElement]) -> Result<Vec<u
         }
         _ => None,
     };
+    let first_corner = outputs.len();
+    outputs.extend(corners.iter().map(|c| c.3.clone()));
     s.outputs = outputs;
     let b = s.entry;
+    // The corners' values, the same for each vertex of the triangle.
+    let mut values = Vec::new();
+    for (n, (source, offset, k, e)) in corners.iter().enumerate() {
+        let float = e.comp == 9;
+        let (load, ty) = if float {
+            ("loadInput.f32", s.t.f32)
+        } else {
+            ("loadInput.i32", s.t.i32)
+        };
+        for col in 0..e.cols {
+            let args = [
+                s.m.i32(*source as u32),
+                s.m.i32(0),
+                s.m.i8(offset + col),
+                s.m.i32(u32::from(*k)),
+            ];
+            let x = s.op(b, load, Attr::ReadNone, ty, 4, &args);
+            values.push(((first_corner + n) as u32, col, float, x));
+        }
+    }
     let number = primitive.map(|id| {
         (
             id,
@@ -119,7 +180,7 @@ fn build(mut outputs: Vec<SigElement>, ps_inputs: &[SigElement]) -> Result<Vec<u
     });
     let stream = s.m.i8(0);
     for vertex in 0..3u32 {
-        for id in 0..passed {
+        for (out, &id) in kept.iter().enumerate() {
             let float = s.inputs[id].comp == 9;
             let (load, ty, store) = if float {
                 ("loadInput.f32", s.t.f32, "storeOutput.f32")
@@ -129,9 +190,14 @@ fn build(mut outputs: Vec<SigElement>, ps_inputs: &[SigElement]) -> Result<Vec<u
             for col in 0..s.inputs[id].cols {
                 let args = [s.m.i32(id as u32), s.m.i32(0), s.m.i8(col), s.m.i32(vertex)];
                 let x = s.op(b, load, Attr::ReadNone, ty, 4, &args);
-                let args = [s.m.i32(id as u32), s.m.i32(0), s.m.i8(col), x];
+                let args = [s.m.i32(out as u32), s.m.i32(0), s.m.i8(col), x];
                 s.op(b, store, Attr::NoUnwind, s.t.void, 5, &args);
             }
+        }
+        for &(id, col, float, x) in &values {
+            let store = if float { "storeOutput.f32" } else { "storeOutput.i32" };
+            let args = [s.m.i32(id), s.m.i32(0), s.m.i8(col), x];
+            s.op(b, store, Attr::NoUnwind, s.t.void, 5, &args);
         }
         for n in 0..2u32 {
             for col in 0..3u32 {

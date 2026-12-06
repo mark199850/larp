@@ -3004,6 +3004,9 @@ impl State {
                 crate::bvh::walker_bound(&stage.shader.hash);
             }
             if stage.walks_listed {
+                if crate::rt::walk_dropped(&stage.shader.hash, true) {
+                    return false;
+                }
                 crate::rt::walks_bound(&stage.shader.hash);
             }
             // Structures it picks from the view heap: kept for the list, or the dispatch is
@@ -3014,6 +3017,9 @@ impl State {
             // A program that reads title memory by address and traces no host structure walks
             // the console's structures, which nothing builds.
             if plan.memory && !plan.structures {
+                if crate::rt::walk_dropped(&stage.shader.hash, stage.walks_listed) {
+                    return false;
+                }
                 crate::rt::walks_unbuilt(&stage.shader.hash);
             }
             STORES.set(t.stores);

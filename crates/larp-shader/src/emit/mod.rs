@@ -118,6 +118,8 @@ mod mesh_expand;
 /// A mesh program lowered as the expansion's compute pass.
 #[cfg(test)]
 mod mesh_expand_tests;
+#[cfg(test)]
+mod per_vertex_tests;
 mod own_bits;
 mod rect;
 mod sampler;
@@ -455,12 +457,15 @@ pub fn translate_mesh_expansion(container: &[u8]) -> Result<MeshExpansion, Shade
             what: "a mesh program with outputs in the passed barycentrics' rows",
         });
     }
-    let vertex = mesh_expand::vertex_shader(layout, outputs, passed);
+    let vertex = mesh_expand::vertex_shader(layout, outputs.clone(), passed, &[]);
     Ok(MeshExpansion {
         compute,
         vertex,
         bytes_per_group: layout.bytes_per_group,
         vertices_per_group: layout.primitives * 3,
+        layout,
+        outputs,
+        passed,
     })
 }
 

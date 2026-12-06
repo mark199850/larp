@@ -668,10 +668,18 @@ fn expanded_mesh_pipeline(
         Some(&(ps, _, quad)) => &translation(ps, quad).expect("translated above").host.dxil,
         None => &[],
     };
+    // A pixel shader that reads attributes per vertex has the vertex puller pass the
+    // triangle's corners' values of them too (`larp_shader::emit::MeshExpansion::vertex_for`).
+    let own_vertex = if ps.is_empty() {
+        None
+    } else {
+        m.vertex_for(ps).map_err(|e| format!("vertex puller for the pixel shader: {e}"))?
+    };
+    let vertex: &[u8] = own_vertex.as_ref().map_or(&m.vertex.dxil, |v| &v.dxil);
     let desc = D3D12_GRAPHICS_PIPELINE_STATE_DESC {
         // SAFETY: a borrowed pointer the description never releases.
         pRootSignature: unsafe { std::mem::transmute_copy(&root) },
-        VS: bytecode(&m.vertex.dxil),
+        VS: bytecode(vertex),
         PS: if ps.is_empty() { D3D12_SHADER_BYTECODE::default() } else { bytecode(ps) },
         BlendState: host_blend(&g.blend, &g.targets),
         SampleMask: sample_mask,
@@ -686,7 +694,7 @@ fn expanded_mesh_pipeline(
         SampleDesc: g.samples,
         ..Default::default()
     };
-    let name = super::blobs::name("expanded mesh graphics", &root_blob, &[&m.vertex.dxil, ps], &state);
+    let name = super::blobs::name("expanded mesh graphics", &root_blob, &[vertex, ps], &state);
     let pso = if depth_bounds {
         graphics_depth_bounds_pipeline(&host.device, &root, &desc, g.depth1(), &name)
     } else {

@@ -50,6 +50,61 @@ pub struct MeshExpansion {
     pub vertex: HostShader,
     pub bytes_per_group: u32,
     pub vertices_per_group: u32,
+    /// What [`Self::vertex_for`] builds another vertex puller from.
+    pub(super) layout: Layout,
+    pub(super) outputs: Vec<SigElement>,
+    pub(super) passed: bool,
+}
+
+/// A corner's value the pixel shader reads per vertex ([`super::lower::VTX_NAME`]): the mesh
+/// output that holds it, the column in that output, the corner, and the element written.
+type Corner = (SigElement, u8, u8, SigElement);
+
+impl MeshExpansion {
+    /// The vertex puller for pixel shader `ps` (a DXIL container): [`Self::vertex`], or, where
+    /// `ps` reads attributes per vertex ([`super::lower::VTX_NAME`] inputs), one that writes
+    /// the triangle's corners' values of them as well (`Ok(None)`: [`Self::vertex`] serves).
+    pub fn vertex_for(&self, ps: &[u8]) -> Result<Option<HostShader>, ShaderError> {
+        use super::lower::{BARY_ROW, VTX_NAME, vertex_value_source};
+        let unsupported = |what| ShaderError::Unsupported { offset: 0, what };
+        let c = crate::dxbc::Container::parse(ps)?;
+        let ps_inputs = match c.part(crate::dxbc::FourCC::ISG1) {
+            Some(p) => super::signature(p.data)?,
+            None => return Ok(None),
+        };
+        let mut corners: Vec<Corner> = Vec::new();
+        for e in ps_inputs.iter().filter(|e| e.name == VTX_NAME) {
+            let (row, col, k) = vertex_value_source(e.index);
+            let source = self
+                .outputs
+                .iter()
+                .find(|o| o.row == Some(row) && o.col <= col && col + e.cols <= o.col + o.cols)
+                .ok_or_else(|| unsupported("a per-vertex pixel input no mesh output holds"))?;
+            if e.row.is_none_or(|r| r >= BARY_ROW) || k > 2 {
+                return Err(unsupported("a per-vertex pixel input the vertex puller cannot pass"));
+            }
+            let element = SigElement {
+                interp: 1,
+                usage: (1 << e.cols) - 1,
+                ..e.clone()
+            };
+            corners.push((source.clone(), col - source.col, k, element));
+        }
+        if corners.is_empty() {
+            return Ok(None);
+        }
+        // Mesh outputs in a row the corners' values take: left out where the pixel shader
+        // does not read them (it gave those rows to the values as free of its inputs).
+        let mut kept = Vec::new();
+        for o in &self.outputs {
+            if !corners.iter().any(|c| c.3.row == o.row) {
+                kept.push(o.clone());
+            } else if o.kind != 0 || ps_inputs.iter().any(|e| e.name == o.name && e.index == o.index) {
+                return Err(unsupported("a mesh output in the row of a per-vertex pixel input"));
+            }
+        }
+        Ok(Some(vertex_shader(self.layout, kept, self.passed, &corners)))
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -229,7 +284,7 @@ fn read(s: &mut Shader, block: usize, at: V) -> V {
 /// (barycentrics without host support, after cyberclanker/victory-rhi
 /// 30438d1) it also writes the barycentrics a pixel shader reads
 /// (`lower::BARY_NAME`): corner `vertex % 3` has weight 1, in both rows.
-pub(super) fn vertex_shader(layout: Layout, outputs: Vec<SigElement>, passed: bool) -> HostShader {
+pub(super) fn vertex_shader(layout: Layout, outputs: Vec<SigElement>, passed: bool, corners: &[Corner]) -> HostShader {
     let mut s = Shader::new(false);
     s.outputs = outputs;
     for (row, (name, kind)) in [("SV_VertexID", 1), ("SV_InstanceID", 2)]
@@ -297,6 +352,7 @@ pub(super) fn vertex_shader(layout: Layout, outputs: Vec<SigElement>, passed: bo
 
     let mut valid: Option<V> = None;
     let mut at = layout.vertex_at(&mut s, check_corners, base, zero);
+    let mut corner_at = Vec::with_capacity(3);
     for k in 0..3 {
         let shift = s.m.i32(k * 10);
         let shifted = s.m.bin(check_corners, Bin::LShr, packed, shift);
@@ -321,6 +377,7 @@ pub(super) fn vertex_shader(layout: Layout, outputs: Vec<SigElement>, passed: bo
             None => reachable,
             Some(prev) => s.m.bin(check_corners, Bin::And, prev, reachable),
         });
+        corner_at.push(address);
         let k = s.m.i32(k);
         let select = s.m.cmp(check_corners, pred::EQ, corner, k);
         at = s.m.select(check_corners, select, address, at);
@@ -366,6 +423,28 @@ pub(super) fn vertex_shader(layout: Layout, outputs: Vec<SigElement>, passed: bo
             };
             let args = [s.m.i32(id as u32), zero, s.m.i8(col), val];
             s.op(emit_degenerate, name, Attr::NoUnwind, s.t.void, 5, &args);
+        }
+    }
+    // The corners' values the pixel shader reads per vertex: the same for each vertex of the
+    // triangle (zero for a degenerate one).
+    for (source, offset, k, e) in corners {
+        let id = s.outputs.len() as u32;
+        s.outputs.push(e.clone());
+        let float = e.comp == 9;
+        let name = if float { "storeOutput.f32" } else { "storeOutput.i32" };
+        let offset = s.m.i32(layout.component(source, *offset));
+        let address = s.m.bin(emit_valid, Bin::Add, corner_at[usize::from(*k)], offset);
+        let loaded = load(&mut s, emit_valid, address, (1 << e.cols) - 1);
+        for col in 0..e.cols {
+            for (block, val) in [(emit_valid, Some(loaded)), (emit_degenerate, None)] {
+                let val = match val {
+                    Some(l) => word(&mut s, block, l, col.into()),
+                    None => zero,
+                };
+                let val = if float { s.m.cast(block, Cast::Bitcast, val, s.t.f32) } else { val };
+                let args = [s.m.i32(id), zero, s.m.i8(col), val];
+                s.op(block, name, Attr::NoUnwind, s.t.void, 5, &args);
+            }
         }
     }
     s.m.terminate(emit_valid, Term::Br(done));
@@ -458,7 +537,7 @@ mod tests {
         assert_eq!(layout.vertex_stride, 4 + 2 * 16);
         assert_eq!(layout.bytes_per_group, layout.head + 124 * 4 + 64 * (4 + 32));
         for passed in [false, true] {
-            let vs = vertex_shader(layout, outputs.clone(), passed);
+            let vs = vertex_shader(layout, outputs.clone(), passed, &[]);
             assert_eq!(vs.stage, HwStage::Vs);
             assert_eq!(vs.root_srvs, vec![SLOT_MESH_DATA]);
             let c = Container::parse(&vs.dxil).unwrap();
@@ -470,6 +549,56 @@ mod tests {
                 assert_eq!(outs[2].name, super::super::lower::BARY_NAME);
                 assert_eq!(outs[3].row, Some(super::super::lower::BARY_ROW + 1));
             }
+        }
+    }
+
+    /// A pixel shader that reads an attribute per vertex gets a vertex puller of its own that
+    /// writes the three corners' values in the rows it gave them, leaving out a mesh output
+    /// it does not read in one of those rows; one that reads none gets the shared puller.
+    #[test]
+    fn a_per_vertex_pixel_shader_gets_its_corners() {
+        use super::super::lower::{VTX_NAME, vertex_value_index};
+        let outputs = vec![
+            element("SV_Position", 3, 9, 0, 4, 4),
+            element("TEXCOORD", 0, 9, 1, 2, 2),
+            SigElement { index: 5, ..element("TEXCOORD", 0, 9, 2, 4, 2) },
+        ];
+        let layout = Layout::new(&mesh(64, 64, 124), &outputs, &[]).unwrap();
+        let expansion = MeshExpansion {
+            compute: vertex_shader(layout, outputs.clone(), true, &[]),
+            vertex: vertex_shader(layout, outputs.clone(), true, &[]),
+            bytes_per_group: layout.bytes_per_group,
+            vertices_per_group: layout.primitives * 3,
+            layout,
+            outputs,
+            passed: true,
+        };
+        let ps_inputs = |corners: bool| {
+            let mut ins = vec![element("TEXCOORD", 0, 9, 1, 2, 2)];
+            if corners {
+                for (k, row) in [(0u8, 2u32), (1, 3), (2, 4)] {
+                    ins.push(SigElement {
+                        index: vertex_value_index(1, 0, k),
+                        ..element(VTX_NAME, 0, 9, row, 2, 1)
+                    });
+                }
+            }
+            let mut s = Shader::new(true);
+            s.inputs = ins;
+            for id in 0..s.inputs.len() {
+                let args = [s.m.i32(id as u32), s.m.i32(0), s.m.i8(0), s.m.undef(s.t.i32)];
+                s.op(s.entry, "loadInput.f32", Attr::ReadNone, s.t.f32, 4, &args);
+            }
+            s.m.terminate(s.entry, Term::Ret);
+            s.finish()
+        };
+        assert!(expansion.vertex_for(&ps_inputs(false)).unwrap().is_none());
+        let vs = expansion.vertex_for(&ps_inputs(true)).unwrap().expect("a puller of its own");
+        let c = Container::parse(&vs.dxil).unwrap();
+        let outs = super::super::signature(c.part(FourCC::OSG1).unwrap().data).unwrap();
+        assert!(!outs.iter().any(|e| e.name == "TEXCOORD" && e.index == 5));
+        for (k, row) in [(0u8, 2u32), (1, 3), (2, 4)] {
+            assert!(outs.iter().any(|e| e.name == VTX_NAME && e.index == vertex_value_index(1, 0, k) && e.row == Some(row)));
         }
     }
 
