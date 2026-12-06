@@ -297,6 +297,31 @@ impl Draw {
     }
 }
 
+/// What of an expanded draw runs (`LARP_MESH_EXPANSION_PART`, to bisect a fault): all of it
+/// (unset), the expansion pass alone with no draw (`pass`), or direct draws only, indirect ones
+/// dropped (`direct`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Part {
+    All,
+    Pass,
+    Direct,
+}
+
+pub(crate) fn part() -> Part {
+    static PART: OnceLock<Part> = OnceLock::new();
+    *PART.get_or_init(|| {
+        let part = match std::env::var("LARP_MESH_EXPANSION_PART").ok().as_deref().map(str::trim) {
+            Some("pass") => Part::Pass,
+            Some("direct") => Part::Direct,
+            _ => Part::All,
+        };
+        if part != Part::All {
+            tracing::warn!(?part, "mesh expansion: only part of each expanded draw runs (LARP_MESH_EXPANSION_PART)");
+        }
+        part
+    })
+}
+
 /// `LARP_MESH_INDIRECT_MODE`: how an indirect expanded draw reads the title's record (0, the
 /// default: x, y and z as they are; 1: their product along x; 2: x alone). The expansion
 /// indexes records by group x alone.

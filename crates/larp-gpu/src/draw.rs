@@ -4816,6 +4816,11 @@ impl State {
         if work == Ok(0) {
             return true;
         }
+        let part = me::part();
+        if part == me::Part::Direct && work.is_err() {
+            me::FAILED.fetch_add(1, Ordering::Relaxed);
+            return false;
+        }
         let ran = (|| {
             let d = me::Draw::begin(list, work, m.group_bytes, m.group_vertices, || {
                 Some((host_signature(2, 12)?, host_signature(0, 16)?))
@@ -4836,6 +4841,9 @@ impl State {
             list.note_op(|| self.op_text(format!("expanded mesh {work:?}"), true));
             d.dispatch(list);
             d.for_reads(list);
+            if part == me::Part::Pass {
+                return Some(());
+            }
             if !self.bind(list, p, false) {
                 return None;
             }
