@@ -88,6 +88,10 @@ fn build() -> &'static [u8; 32] {
         if !larp_shader::emit::host_ray_queries() {
             hash.update(b"no ray queries");
         }
+        // Likewise barycentrics passed by a geometry stage (`set_passed_barycentrics`).
+        if larp_shader::emit::passed_barycentrics() {
+            hash.update(b"passed barycentrics");
+        }
         // So are the switches a translation reads: without them here a
         // run with a translator switch set is served the translations an
         // earlier run of the same executable cached with the switch unset.

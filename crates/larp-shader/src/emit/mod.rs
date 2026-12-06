@@ -97,6 +97,7 @@
 //!   It binds nothing.
 
 mod alike;
+mod barygs;
 mod bitcode;
 /// Typed buffer accesses run on the host GPU (normalized codes, d16 data).
 #[cfg(test)]
@@ -127,8 +128,10 @@ use crate::{ShaderError, io, ir, resource, structure};
 
 pub use sampler::StaticSampler;
 pub use lower::{
-    bvh_fences_enabled, host_ray_queries, host_uses_wave32, set_host_amd, set_host_max_wave, set_host_ray_queries,
+    bvh_fences_enabled, host_ray_queries, host_uses_wave32, passed_barycentrics, set_host_amd, set_host_max_wave,
+    set_host_ray_queries, set_passed_barycentrics,
 };
+pub use barygs::{barycentric_gs, reads_passed_barycentrics};
 pub use rect::rect_list_gs;
 pub use shader::{
     BYTES_IN_HEAP, CONSTANTS_IN_HEAP, CONSTANTS_REACH, MEMORY_FAULTS, MEMORY_PAGES, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEMORY, SLOT_SHIFTS, SLOT_STRIDES,

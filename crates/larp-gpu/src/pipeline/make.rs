@@ -1392,9 +1392,31 @@ fn amd_glass_left_out(shaders: &[Arc<Shader>]) -> bool {
     is_amd && shaders.iter().any(|s| s.hash.eq_ignore_ascii_case(AMD_GLASS_PREPASS))
 }
 
+/// Programs that hang AMD RDNA 1 (RX 5000) at the sunset cut of the intro, "let's have some
+/// fun" (DXGI_ERROR_DEVICE_HUNG right after their pipelines are made; the same pair the
+/// Linux RDNA 1 runner skips, lobomfz/VIctory-xmem#370).
+const RDNA1_HANGS: [&str; 2] = ["24abbd85477b8da6", "f22a76fcb967ee59"];
+
+/// [`RDNA1_HANGS`] are left out on AMD cards without inline ray queries (RDNA 1);
+/// `LARP_RDNA1_HANGS=1` keeps them.
+fn rdna1_hang_left_out(shaders: &[Arc<Shader>]) -> bool {
+    static KEEP: OnceLock<bool> = OnceLock::new();
+    if *KEEP.get_or_init(|| std::env::var_os("LARP_RDNA1_HANGS").is_some_and(|v| v == "1")) {
+        return false;
+    }
+    static RDNA1: OnceLock<bool> = OnceLock::new();
+    let rdna1 = *RDNA1.get_or_init(|| {
+        crate::host::host().is_some_and(|h| h.is_amd()) && !larp_shader::emit::host_ray_queries()
+    });
+    rdna1 && shaders.iter().any(|s| RDNA1_HANGS.iter().any(|h| s.hash.eq_ignore_ascii_case(h)))
+}
+
 fn left_out(shaders: &[Arc<Shader>]) -> Option<&'static str> {
     if !leave_out().is_empty() && shaders.iter().any(|s| leave_out().contains(&s.hash)) {
         return Some("named in LARP_LEAVE_OUT");
+    }
+    if rdna1_hang_left_out(shaders) {
+        return Some("AMD RDNA 1 GPU hang at the intro's sunset cut (LARP_RDNA1_HANGS=1 keeps it)");
     }
     if amd_glass_left_out(shaders) {
         return Some("AMD amdxc64 breakable-glass prepass crash workaround (LARP_AMD_GLASS_PREPASS=1 keeps it)");

@@ -1897,6 +1897,34 @@ fn create() -> windows::core::Result<Host> {
                  and replacement shaders that trace are not used"
             );
         }
+        // Barycentrics for pixel shaders (`SV_Barycentrics`, `GetAttributeAtVertex`): AMD
+        // RDNA 1 (RX 5000) reports none, and refused every pipeline whose pixel shader reads
+        // them (E_INVALIDARG; hundreds of the near scene's pipelines). Without them a geometry
+        // stage of ours passes them (`larp_shader::emit::barycentric_gs`, after
+        // VIctory-xmem-RDNA1). `LARP_PASSED_BARY=1|0` forces passing on|off.
+        {
+            let mut o3 = D3D12_FEATURE_DATA_D3D12_OPTIONS3::default();
+            let supported = device
+                .CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS3, (&raw mut o3).cast(), size_of_val(&o3) as u32)
+                .is_ok()
+                && o3.BarycentricsSupported.as_bool();
+            let forced = std::env::var("LARP_PASSED_BARY").ok().and_then(|v| match v.trim() {
+                "1" => Some(true),
+                "0" => Some(false),
+                _ => None,
+            });
+            let passed = forced.unwrap_or(!supported);
+            if passed {
+                tracing::warn!(
+                    supported,
+                    ?forced,
+                    "host device: no pixel-shader barycentrics; a geometry stage passes them (LARP_PASSED_BARY=0: off)"
+                );
+            } else {
+                tracing::info!(supported, ?forced, "host device: pixel-shader barycentrics");
+            }
+            larp_shader::emit::set_passed_barycentrics(passed);
+        }
         let messages = debug
             .then(|| device.cast::<ID3D12InfoQueue>().ok())
             .flatten();

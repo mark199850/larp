@@ -325,6 +325,11 @@ pub(crate) struct Input {
 }
 
 /// The console's own primitive topology types.
+/// Pipelines whose pixel shader reads passed barycentrics (a host without them): those a
+/// geometry stage of ours feeds ([`larp_shader::emit::barycentric_gs`]), and those refused.
+static BARY_GS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+static BARY_REFUSED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
 const RECTANGLES: i32 = 19;
 const QUADS: i32 = 32;
 
@@ -882,12 +887,45 @@ impl HostPipeline {
                 Err(e) => tracing::warn!(error = %e, ?shaders, "rectangle geometry stage: not made, the draws fall back"),
             }
         }
+        // A pixel shader that reads barycentrics on a host without them
+        // (`larp_shader::emit::barycentric_gs`, after VIctory-xmem-RDNA1
+        // ad503e2): a geometry stage of ours passes each triangle on with its
+        // corners' barycentrics. Rectangles, lines and points have no such
+        // stage: those pipelines are refused (the host would refuse them for
+        // the unfed pixel inputs).
+        let mut bary_gs = None;
+        if let Some(ps) = stages.get(1).and_then(|&(s, _, quad)| translation(s, quad))
+            && larp_shader::emit::reads_passed_barycentrics(&ps.host.dxil)
+        {
+            let triangles = g.topology.0 != RECTANGLES
+                && (g.topology.0 == QUADS || g.topology == D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE);
+            let vs = &stages[0].0.translated()?.host.dxil;
+            let made = if triangles {
+                larp_shader::emit::barycentric_gs(vs, &ps.host.dxil).map_err(|e| e.to_string())
+            } else {
+                Err("not a triangle list (rectangles, lines or points)".into())
+            };
+            match made {
+                Ok(gs) => {
+                    let n = BARY_GS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+                    if n.is_power_of_two() {
+                        tracing::info!(?shaders, gs_pipelines = n, "a geometry stage passes the barycentrics its pixel shader reads");
+                    }
+                    bary_gs = Some(gs);
+                }
+                Err(e) => {
+                    let n = BARY_REFUSED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+                    tracing::warn!(error = %e, ?shaders, refused = n, "no geometry stage for barycentrics: pipeline refused");
+                    return None;
+                }
+            }
+        }
         let mut desc = D3D12_GRAPHICS_PIPELINE_STATE_DESC {
             // SAFETY: a borrowed pointer the description never releases.
             pRootSignature: unsafe { std::mem::transmute_copy(&root) },
             VS: code(0),
             PS: code(1),
-            GS: rect_gs.as_ref().map_or(D3D12_SHADER_BYTECODE::default(), |gs| {
+            GS: rect_gs.as_ref().or(bary_gs.as_ref()).map_or(D3D12_SHADER_BYTECODE::default(), |gs| {
                 D3D12_SHADER_BYTECODE {
                     pShaderBytecode: gs.as_ptr().cast(),
                     BytecodeLength: gs.len(),
@@ -918,7 +956,7 @@ impl HostPipeline {
         // disk; the others keep theirs.
         let name = |gs: Option<&Vec<u8>>| match gs {
             Some(gs) => super::blobs::name(
-                "graphics rectangles",
+                if bary_gs.is_some() { "graphics barycentrics" } else { "graphics rectangles" },
                 &root_blob,
                 &[&code_bytes(&code(0)), &code_bytes(&code(1)), &gs[..]],
                 &state,
@@ -947,7 +985,7 @@ impl HostPipeline {
         // Before the host compiles it: a crash in the driver's compiler
         // leaves this line without the "made" line after it.
         tracing::trace!(?shaders, "host pipeline: creating");
-        let mut made = make(&desc, &name(rect_gs.as_ref()));
+        let mut made = make(&desc, &name(rect_gs.as_ref().or(bary_gs.as_ref())));
         if made.is_err() && super::blobs::passed_over() {
             // Its blob is on disk: not made now (`super::blobs::unless_on_disk`).
             return None;
