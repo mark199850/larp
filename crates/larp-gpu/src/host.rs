@@ -1931,12 +1931,20 @@ fn create() -> windows::core::Result<Host> {
                 "0" => Some(false),
                 _ => None,
             });
-            let passed = forced.unwrap_or(!supported);
+            // Off unless asked: on an RX 5700 (Windows 10) the GPU faulted within seconds of
+            // gameplay with the geometry stage on, and played on without it (2026-12-06,
+            // LARP_PASSED_BARY=0 against LARP_MESH_EXPANSION=0); those pipelines are refused.
+            let passed = forced.unwrap_or(false);
             if passed {
                 tracing::warn!(
                     supported,
                     ?forced,
-                    "host device: no pixel-shader barycentrics; a geometry stage passes them (LARP_PASSED_BARY=0: off)"
+                    "host device: no pixel-shader barycentrics; a geometry stage passes them (LARP_PASSED_BARY=1)"
+                );
+            } else if !supported {
+                tracing::warn!(
+                    "host device: no pixel-shader barycentrics; pipelines whose pixel shader reads them are refused \
+                     (LARP_PASSED_BARY=1 passes them from a geometry stage, which faulted an RX 5700)"
                 );
             } else {
                 tracing::info!(supported, ?forced, "host device: pixel-shader barycentrics");
