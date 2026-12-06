@@ -1296,7 +1296,7 @@ pub(crate) fn log_removal_context() {
 
 /// With device-removed data: each host list's notes as it was last closed, by the name it
 /// was given then ([`HostList::close`]).
-static NOTES_BY_NAME: Mutex<std::collections::BTreeMap<String, Vec<Note>>> =
+static NOTES_BY_NAME: Mutex<std::collections::BTreeMap<String, Vec<Vec<Note>>>> =
     Mutex::new(std::collections::BTreeMap::new());
 
 /// Time spent in submissions since the last frame-rate line, in
@@ -10046,8 +10046,14 @@ impl Host {
                         .filter(|n| !n.is_empty())
                     {
                         text.push_str(&format!(" ({name})"));
+                        let set = history.iter().filter(|op| **op == D3D12_AUTO_BREADCRUMB_OP_SETMARKER).count();
+                        let by_name = NOTES_BY_NAME.lock().unwrap_or_else(|e| e.into_inner());
+                        // The newest close whose notes are as many as the list's markers.
+                        let notes = by_name
+                            .get(&name)
+                            .and_then(|kept| kept.iter().rev().find(|n| n.len() == set && set > 0));
                         if markers.is_empty()
-                            && let Some(notes) = NOTES_BY_NAME.lock().unwrap_or_else(|e| e.into_inner()).get(&name)
+                            && let Some(notes) = notes
                         {
                             markers = history
                                 .iter()
@@ -10057,6 +10063,10 @@ impl Host {
                                 .map(|((at, _), (note, _))| (at as u32, note.clone()))
                                 .collect();
                             text.push_str(&format!(", {} notes", notes.len()));
+                        } else if markers.is_empty() {
+                            let lens: Vec<usize> = by_name.get(&name).map_or_else(Vec::new, |k| k.iter().map(Vec::len).collect());
+                            let ops: Vec<u32> = history.iter().map(|op| op.0 as u32).collect();
+                            text.push_str(&format!(", {set} markers; notes of its last closes {lens:?}; its ops {ops:?}"));
                         }
                     }
                     if markers.is_empty() {
@@ -10293,7 +10303,14 @@ impl HostList {
             // SAFETY: our list; the name is copied.
             let _ = unsafe { self.list.SetName(&windows::core::HSTRING::from(name.as_str())) };
             let notes = self.notes.lock().unwrap_or_else(|e| e.into_inner()).clone();
-            NOTES_BY_NAME.lock().unwrap_or_else(|e| e.into_inner()).insert(name, notes);
+            // A few closes kept: the list may be recorded again before the GPU is done with
+            // an earlier submission of it.
+            let mut by_name = NOTES_BY_NAME.lock().unwrap_or_else(|e| e.into_inner());
+            let kept = by_name.entry(name).or_default();
+            kept.push(notes);
+            if kept.len() > 8 {
+                kept.remove(0);
+            }
         }
         crate::query::close(self);
         self.card_budget_out();
