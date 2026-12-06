@@ -1258,29 +1258,29 @@ pub(crate) fn removal_context() -> String {
 /// another thread holds the line.
 pub(crate) fn log_removal_context() {
     static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-    if SAID.swap(true, Ordering::Relaxed) {
+    // Set once the first thread has said all of it: another thread that meets the removal
+    // (several lists fail to reset at once) waits for it before it ends the process, which
+    // otherwise cut the report off (RX 5700, 2026-12-06).
+    static DONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if SAID.swap(true, Ordering::AcqRel) {
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !DONE.load(Ordering::Acquire) && std::time::Instant::now() < until {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
         return;
     }
     tracing::error!("device removal: {}", removal_context());
     let line = match LINE.try_lock() {
-        Ok(line) => line,
-        Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+        Ok(line) => Some(line),
+        Err(std::sync::TryLockError::Poisoned(e)) => Some(e.into_inner()),
         Err(std::sync::TryLockError::WouldBlock) => {
             tracing::error!("device removal: the line of flights sent ahead was held by another thread; its flights are not said");
-            if dred_on()
-                && let Some(host) = host()
-            {
-                tracing::error!("device removal, device-removed data{}", host.removal_data(&[]));
-            }
-            return;
+            None
         }
     };
-    let flights = flights_of(&line);
-    if !flights.is_empty() {
-        say_flights(&flights, "in the line at the removal", 0, true);
-    }
-    // With `LARP_D3D12_DRED`: the faulting address and where each list stopped, whichever
-    // path met the removal first (a list that failed to reset says no more than that).
+    let flights = line.as_deref().map(flights_of).unwrap_or_default();
+    // With `LARP_D3D12_DRED`, first: the faulting address and where each list stopped,
+    // whichever path met the removal (a list that failed to reset says no more than that).
     if dred_on()
         && let Some(host) = host()
     {
@@ -1288,6 +1288,10 @@ pub(crate) fn log_removal_context() {
             flights.iter().flat_map(|f| f.order.iter().map(|&i| f.lists[i].host())).collect();
         tracing::error!("device removal, device-removed data{}{}", host.removal_data(&runs), last_notes(&runs));
     }
+    if !flights.is_empty() {
+        say_flights(&flights, "in the line at the removal", 0, true);
+    }
+    DONE.store(true, Ordering::Release);
 }
 
 /// Time spent in submissions since the last frame-rate line, in
