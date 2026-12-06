@@ -1294,6 +1294,11 @@ pub(crate) fn log_removal_context() {
     DONE.store(true, Ordering::Release);
 }
 
+/// With device-removed data: each host list's notes as it was last closed, by the name it
+/// was given then ([`HostList::close`]).
+static NOTES_BY_NAME: Mutex<std::collections::BTreeMap<String, Vec<Note>>> =
+    Mutex::new(std::collections::BTreeMap::new());
+
 /// Time spent in submissions since the last frame-rate line, in
 /// microseconds: preparing them on the CPU (title memory copies, texture
 /// detiling), then waiting for the GPU.
@@ -10041,6 +10046,22 @@ impl Host {
                         .filter(|n| !n.is_empty())
                     {
                         text.push_str(&format!(" ({name})"));
+                        if markers.is_empty()
+                            && let Some(notes) = NOTES_BY_NAME.lock().unwrap_or_else(|e| e.into_inner()).get(&name)
+                        {
+                            markers = history
+                                .iter()
+                                .enumerate()
+                                .filter(|(_, op)| **op == D3D12_AUTO_BREADCRUMB_OP_SETMARKER)
+                                .zip(notes.iter())
+                                .map(|((at, _), (note, _))| (at as u32, note.clone()))
+                                .collect();
+                            text.push_str(&format!(", {} notes", notes.len()));
+                        }
+                    }
+                    if markers.is_empty() {
+                        let contexts_here = contexts.get(at).map_or(0, |c| c.1.len());
+                        text.push_str(&format!(", no marker texts (runtime contexts {contexts_here})"));
                     }
                     if done > 0 {
                         text.push_str(&in_flight(history, &markers, done as usize));
@@ -10264,6 +10285,16 @@ impl HostList {
     }
 
     pub(crate) fn close(&self) {
+        // With device-removed data: the list named for this host list, and its notes kept by
+        // that name for the report ([`Host::removal_data`]), which finds the runtime's lists
+        // by name (their objects did not match ours on an RX 5700).
+        if dred_on() {
+            let name = format!("host list {:x}", std::ptr::from_ref(self) as usize);
+            // SAFETY: our list; the name is copied.
+            let _ = unsafe { self.list.SetName(&windows::core::HSTRING::from(name.as_str())) };
+            let notes = self.notes.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            NOTES_BY_NAME.lock().unwrap_or_else(|e| e.into_inner()).insert(name, notes);
+        }
         crate::query::close(self);
         self.card_budget_out();
         crate::mesh_expansion::close(self);
