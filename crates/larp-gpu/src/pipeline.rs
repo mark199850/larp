@@ -64,6 +64,9 @@ pub(crate) struct Shader {
     translated: OnceLock<Option<Translated>>,
     /// A pixel program's quad mask variant ([`Shader::quad_translated`]).
     quad: OnceLock<Option<Translated>>,
+    /// A mesh program as compute and a vertex puller, for hosts without mesh shaders
+    /// ([`Shader::expanded_mesh`]).
+    expanded_mesh: OnceLock<Result<larp_shader::emit::MeshExpansion, String>>,
 }
 
 impl std::fmt::Debug for Shader {
@@ -112,6 +115,7 @@ fn shader_hashed(stage: &'static str, bytes: &[u8], full: blake3::Hash) -> Arc<S
                 container: Arc::from(bytes),
                 translated: OnceLock::new(),
                 quad: OnceLock::new(),
+                expanded_mesh: OnceLock::new(),
             })
         })
         .clone()
@@ -138,6 +142,30 @@ pub(crate) struct Translated {
 }
 
 impl Shader {
+    /// The mesh expansion of a mesh program (`crate::mesh_expansion`), made on first use; one
+    /// that does not expand is logged once. `LARP_SHADER_SAVE` keeps its two shaders.
+    pub(crate) fn expanded_mesh(&self) -> Result<&larp_shader::emit::MeshExpansion, &str> {
+        self.expanded_mesh
+            .get_or_init(|| {
+                let _zone = larp_tracy::zone!("mesh expansion", "{}", self.hash);
+                let done = larp_shader::emit::translate_mesh_expansion(&self.container).map_err(|e| e.to_string());
+                if let Some(dir) = std::env::var_os("LARP_SHADER_SAVE")
+                    && let Ok(m) = &done
+                {
+                    let dir = std::path::PathBuf::from(dir);
+                    let _ = std::fs::create_dir_all(&dir);
+                    let _ = std::fs::write(dir.join(format!("{}.expand-cs.dxil", self.hash)), &m.compute.dxil);
+                    let _ = std::fs::write(dir.join(format!("{}.expand-vs.dxil", self.hash)), &m.vertex.dxil);
+                }
+                if let Err(e) = &done {
+                    tracing::warn!(hash = %self.hash, error = %e, "mesh program does not expand; its draws are dropped");
+                }
+                done
+            })
+            .as_ref()
+            .map_err(String::as_str)
+    }
+
     /// The translation, made on first use; a shader that does not
     /// translate is logged once.
     pub(crate) fn translated(&self) -> Option<&Translated> {
@@ -380,6 +408,7 @@ pub(crate) fn quad_mask_stage(first: &Shader) -> Option<Arc<Shader>> {
         container: Arc::from([]),
         translated,
         quad: OnceLock::new(),
+        expanded_mesh: OnceLock::new(),
     }))
 }
 

@@ -2117,6 +2117,9 @@ pub(crate) struct HostList {
     /// Device-local scratch buffer for clamped indirect arguments (`indirect`),
     /// grown to the largest indirect execution recorded on the list.
     indirect_args: Mutex<Option<(ID3D12Resource, u64)>>,
+    /// The scratch buffer of this recording's expanded mesh draws and the states it left its
+    /// parts in (`crate::mesh_expansion`), given back to the common state at the close.
+    pub(crate) mesh_slot: Mutex<Option<crate::mesh_expansion::Slot>>,
     /// A device-local buffer constant buffer views of the list read, filled by copies on the card ([`HostList::card_constants`]):
     /// the buffer, the bytes used, and whether it is in the constant buffer
     /// state (it decays to the common state when a submission has run).
@@ -6363,6 +6366,7 @@ impl Host {
                 budget: OnceLock::new(),
                 card_budget: OnceLock::new(),
                 indirect_args: Mutex::default(),
+                mesh_slot: Mutex::default(),
                 card_constants: Mutex::default(),
                 card_reads: Mutex::default(),
                 repeat: std::sync::atomic::AtomicU8::new(0),
@@ -10198,6 +10202,7 @@ impl HostList {
     pub(crate) fn close(&self) {
         crate::query::close(self);
         self.card_budget_out();
+        crate::mesh_expansion::close(self);
         // The fills held for the close (`crate::fillclose`), on the thread
         // that closes the list.
         self.deferred().at_close.run(true);
@@ -10291,6 +10296,8 @@ impl HostList {
     fn clear(&self) {
         self._alive.used();
         self.id.store(fresh_id(), Ordering::Relaxed);
+        // (a recording closed gave it back already: `crate::mesh_expansion::close`)
+        *self.mesh_slot.lock().unwrap_or_else(|e| e.into_inner()) = None;
         {
             let mut deferred = self.deferred();
             deferred.clear();
@@ -12882,6 +12889,7 @@ impl Meter {
             );
         }
         late_line(frames);
+        crate::mesh_expansion::line(frames);
         #[cfg(feature = "diagnostics")]
         crate::queues::line(frames);
         #[cfg(feature = "diagnostics")]

@@ -114,6 +114,10 @@ mod counted;
 pub mod host;
 mod lower;
 mod made;
+mod mesh_expand;
+/// A mesh program lowered as the expansion's compute pass.
+#[cfg(test)]
+mod mesh_expand_tests;
 mod own_bits;
 mod rect;
 mod sampler;
@@ -132,6 +136,7 @@ pub use lower::{
     set_host_ray_queries, set_passed_barycentrics,
 };
 pub use barygs::{barycentric_gs, reads_passed_barycentrics};
+pub use mesh_expand::{MeshExpansion, SLOT_MESH_DATA};
 pub use rect::rect_list_gs;
 pub use shader::{
     BYTES_IN_HEAP, CONSTANTS_IN_HEAP, CONSTANTS_REACH, MEMORY_FAULTS, MEMORY_PAGES, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEMORY, SLOT_SHIFTS, SLOT_STRIDES,
@@ -416,6 +421,47 @@ pub fn translate(container: &[u8]) -> Result<HostShader, ShaderError> {
         }
     }
     translate_built(&c, &native, &p)
+}
+
+thread_local! {
+    /// Set by [`translate_mesh_expansion`] for the translation it runs.
+    static EXPANDING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// What the expansion's lowering laid out ([`emit_program`]): the record layout and the
+    /// program's vertex outputs, for the vertex shader that draws the records.
+    static EXPANDED: std::cell::RefCell<Option<(mesh_expand::Layout, Vec<container::SigElement>)>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Translates a mesh program to a compute meshlet writer and a vertex puller, for hosts
+/// without mesh shaders (AMD RDNA 1 on Windows; ported from VIctory-xmem-RDNA1 ad503e2). The
+/// caller binds one buffer as the compute UAV and the vertex SRV ([`SLOT_MESH_DATA`]),
+/// moves it between the two states, and draws `vertices_per_group` vertices with one
+/// instance per compute group, both starting at zero. The compute shader's bindings are the
+/// mesh program's own ([`translate`]) and the buffer.
+pub fn translate_mesh_expansion(container: &[u8]) -> Result<MeshExpansion, ShaderError> {
+    EXPANDED.set(None);
+    let before = EXPANDING.replace(true);
+    let compute = translate(container);
+    EXPANDING.set(before);
+    let mut compute = compute?;
+    let Some((layout, outputs)) = EXPANDED.take() else {
+        return Err(ShaderError::Unsupported { offset: 0, what: "mesh expansion of a non-mesh program" });
+    };
+    compute.stage = HwStage::Cs;
+    let passed = lower::passed_barycentrics();
+    if passed && outputs.iter().any(|e| e.row.is_some_and(|r| r >= lower::BARY_ROW)) {
+        return Err(ShaderError::Unsupported {
+            offset: 0,
+            what: "a mesh program with outputs in the passed barycentrics' rows",
+        });
+    }
+    let vertex = mesh_expand::vertex_shader(layout, outputs, passed);
+    Ok(MeshExpansion {
+        compute,
+        vertex,
+        bytes_per_group: layout.bytes_per_group,
+        vertices_per_group: layout.primitives * 3,
+    })
 }
 
 /// [`translate`] of a pixel program's container, as the variant that takes the
@@ -1061,6 +1107,20 @@ fn emit_program(
         }
         _ => 0,
     };
+    // A mesh program lowered as compute writing one record a group ([`translate_mesh_expansion`]).
+    let expansion = if EXPANDING.get() && native.stage == HwStage::Ms {
+        let unsupported = |what| ShaderError::Unsupported { offset: 0, what };
+        if !inputs.is_empty() {
+            return Err(unsupported("mesh expansion with an incompatible input signature"));
+        }
+        if native.layout.iter().any(|root| root.slot == SLOT_MESH_DATA) {
+            return Err(unsupported("mesh expansion root register in use"));
+        }
+        let layout = mesh_expand::Layout::new(&native.io, &outputs, &prims)?;
+        Some((layout, outputs.clone()))
+    } else {
+        None
+    };
     let parts = lower::Parts {
         native,
         p,
@@ -1072,10 +1132,17 @@ fn emit_program(
         prims,
         mesh_stride,
     };
-    let l = lower::with_idle_lds_reads(by_hash::idle_lds_reads(c), || lower::lower(&parts))?;
+    let l = lower::with_idle_lds_reads(by_hash::idle_lds_reads(c), || match &expansion {
+        Some((layout, _)) => lower::with_expansion(*layout, || lower::lower(&parts)),
+        None => lower::lower(&parts),
+    })?;
+    let stage = if expansion.is_some() { HwStage::Cs } else { native.stage };
+    if let Some(laid) = expansion {
+        EXPANDED.set(Some(laid));
+    }
     let wave_size = l.wave_size;
     let shader = HostShader {
-        stage: native.stage,
+        stage,
         dxil: l.dxil,
         user_data: l.user_data,
         static_samplers: l
