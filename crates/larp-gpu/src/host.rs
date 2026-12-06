@@ -740,13 +740,117 @@ fn notes_on() -> bool {
 /// memory a fault report's address lay in: the report lists every range
 /// that ever held the address, with the times it was bound and unbound.
 pub(crate) fn note_buffer(what: &'static str, buffer: &ID3D12Resource, size: u64) {
-    if size < (1 << 20) || !notes_on() {
+    // With `LARP_D3D12_DRED` every buffer goes in the list a fault report looks its address up
+    // in ([`noted_near`]), whatever its size.
+    let listed = dred_on();
+    if !listed && (size < (1 << 20) || !notes_on()) {
         return;
     }
     // SAFETY: a plain query of a buffer.
     let at = unsafe { buffer.GetGPUVirtualAddress() };
-    tracing::debug!(what, size, at = format_args!("{at:#x}"), "noted host objects: a buffer made");
-    Gone::attach(buffer, what, format!("size={size} at={at:#x}"));
+    if size >= (1 << 20) && notes_on() {
+        tracing::debug!(what, size, at = format_args!("{at:#x}"), "noted host objects: a buffer made");
+    }
+    let id = if listed { noted_made(what, at, size) } else { 0 };
+    let gone = Box::into_raw(Box::new(Gone {
+        methods: &GONE_METHODS,
+        refs: AtomicU32::new(1),
+        what,
+        shape: format!("size={size} at={at:#x}"),
+        noted: (id != 0).then_some((at, id)),
+        #[cfg(feature = "diagnostics")]
+        object: buffer.as_raw() as usize,
+    }));
+    Gone::hand(buffer, &GONE_KEY, gone, what);
+}
+
+/// A buffer in the list of [`noted_near`]: what it is for, its bytes, when it was made and
+/// when the host destroyed it (`crate::host::now_ms`).
+struct Noted {
+    id: u64,
+    what: &'static str,
+    size: u64,
+    made: u64,
+    gone: Option<u64>,
+}
+
+/// The buffers made with `LARP_D3D12_DRED`, by their address on the card: a fault report says
+/// which of them held the faulting address, alive or gone, and which ended just below it.
+/// Each address keeps its last few buffers.
+static NOTED: Mutex<std::collections::BTreeMap<u64, Vec<Noted>>> = Mutex::new(std::collections::BTreeMap::new());
+
+fn noted_made(what: &'static str, at: u64, size: u64) -> u64 {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    let id = NEXT.fetch_add(1, Ordering::Relaxed);
+    let mut noted = NOTED.lock().unwrap_or_else(|e| e.into_inner());
+    let list = noted.entry(at).or_default();
+    if list.len() >= 4 {
+        list.remove(0);
+    }
+    list.push(Noted { id, what, size: size.max(1), made: now_ms(), gone: None });
+    id
+}
+
+fn noted_gone(at: u64, id: u64) {
+    let mut noted = NOTED.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(n) = noted.get_mut(&at).and_then(|l| l.iter_mut().find(|n| n.id == id)) {
+        n.gone = Some(now_ms());
+    }
+}
+
+/// For a fault report: the noted buffers ([`note_buffer`]) whose range holds `va`, alive or
+/// gone, with their times; else the nearest one ending at or below it and the nearest one
+/// starting above it.
+pub(crate) fn noted_near(va: u64) -> String {
+    if !dred_on() {
+        return String::new();
+    }
+    let Ok(noted) = NOTED.try_lock() else {
+        return "; the noted buffers were locked".to_owned();
+    };
+    let now = now_ms();
+    let say = |at: u64, n: &Noted| {
+        let gone = match n.gone {
+            Some(g) => format!("gone {} ms before", now.saturating_sub(g)),
+            None => "alive".to_owned(),
+        };
+        format!(
+            "{} {at:#x}+{:#x} (made {} ms before, {gone})",
+            n.what,
+            n.size,
+            now.saturating_sub(n.made)
+        )
+    };
+    let mut holding = Vec::new();
+    let mut below: Option<(u64, String)> = None;
+    for (&at, list) in noted.range(..=va).rev() {
+        for n in list {
+            let end = at + n.size;
+            if va < end {
+                if holding.len() < 8 {
+                    holding.push(say(at, n));
+                }
+            } else if below.as_ref().is_none_or(|(e, _)| end > *e) {
+                below = Some((end, say(at, n)));
+            }
+        }
+    }
+    let count: usize = noted.values().map(Vec::len).sum();
+    let mut text = format!("; of {count} noted buffers");
+    if holding.is_empty() {
+        text.push_str(" none held it");
+    } else {
+        text.push_str(&format!(" it lay in {holding:?}"));
+    }
+    if let Some((end, s)) = below {
+        text.push_str(&format!("; the nearest below ends {:#x} before it: {s}", va - end));
+    }
+    if let Some((&at, list)) = noted.range(va + 1..).next()
+        && let Some(n) = list.last()
+    {
+        text.push_str(&format!("; the nearest above starts {:#x} after it: {}", at - va, say(at, n)));
+    }
+    text
 }
 
 /// `LARP_NOTE_BUFFERS=1`: as [`note_buffer`], for a host texture of 1 MiB
@@ -785,6 +889,8 @@ struct Gone {
     refs: AtomicU32,
     what: &'static str,
     shape: String,
+    /// Its place in [`NOTED`] (address, id), to mark it gone.
+    noted: Option<(u64, u64)>,
     /// The object, as [`LET_GO`] has it.
     #[cfg(feature = "diagnostics")]
     object: usize,
@@ -816,9 +922,15 @@ impl Gone {
             refs: AtomicU32::new(1),
             what,
             shape,
+            noted: None,
             #[cfg(feature = "diagnostics")]
             object: object.as_raw() as usize,
         }));
+        Gone::hand(object, key, gone, what);
+    }
+
+    /// Hands `gone` (made by `Box::into_raw`) to `object` as its private data under `key`.
+    fn hand(object: &ID3D12Resource, key: &windows::core::GUID, gone: *mut Gone, what: &'static str) {
         // SAFETY: a COM object of ours, its first field its method table;
         // the `IUnknown` made here owns the reference it was made with.
         let unknown = unsafe { windows::core::IUnknown::from_raw(gone.cast()) };
@@ -860,6 +972,12 @@ impl Gone {
         if left == 0 {
             // SAFETY: the last reference: made by `Box::into_raw` in `attach`.
             let gone = unsafe { Box::from_raw(this.cast::<Gone>()) };
+            if let Some((at, id)) = gone.noted {
+                noted_gone(at, id);
+                if !notes_on() {
+                    return left;
+                }
+            }
             #[cfg(feature = "diagnostics")]
             if gone.what == crate::shows::WHAT {
                 crate::shows::gone(gone.object, &gone.shape);
@@ -9943,6 +10061,7 @@ impl Host {
                 }
                 text.push_str(&crate::shadow::near(va));
                 text.push_str(&crate::descriptor::host::near_heaps(va));
+                text.push_str(&noted_near(va));
             }
             // The plain output: the extended one (with marker texts) came
             // back without stopped lists on this host.
@@ -13870,6 +13989,7 @@ impl Host {
             let mut data = std::ptr::null_mut();
             // SAFETY: a live buffer in memory the CPU maps, mapped whole.
             if unsafe { buffer.Map(0, None, Some(&mut data)) }.is_ok() {
+                note_buffer("shared scratch", &buffer, size);
                 return Some((buffer, data.cast()));
             }
         }
@@ -14151,7 +14271,13 @@ impl Host {
         // SAFETY: a plain buffer, with a live heap for a placed allocation.
         let made = unsafe {
             if let Some((heap, offset)) = placement {
-                device.CreatePlacedResource2(heap, offset, &desc, D3D12_BARRIER_LAYOUT_UNDEFINED, None, None, &mut buffer)
+                device.CreatePlacedResource2(heap, offset, &desc, D3D12_BARRIER_LAYOUT_UNDEFINED, None, None, &mut buffer).map(
+                    |()| {
+                        if let Some(buffer) = &buffer {
+                            note_buffer("title memory's copy, placed", buffer, size);
+                        }
+                    },
+                )
             } else {
                 crate::made::at("card buffer", size);
                 MADE[4].fetch_add(1, Ordering::Relaxed);
@@ -14244,7 +14370,11 @@ impl Host {
         let made =
             unsafe { self.device.CreatePlacedResource(heap, from, &desc, D3D12_RESOURCE_STATE_COMMON, None, &mut buffer) };
         match made {
-            Ok(()) => buffer,
+            Ok(()) => buffer.inspect(|b| {
+                if from != 0 {
+                    note_buffer("unordered access, placed further in a heap of its own", b, size);
+                }
+            }),
             Err(e) => {
                 tracing::warn!(error = %e, from, size, "host buffers: no unordered-access buffer placed in its heap");
                 None
