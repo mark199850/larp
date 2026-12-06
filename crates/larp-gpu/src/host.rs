@@ -9978,8 +9978,34 @@ impl Host {
                      lists (on NVIDIA check the shader heap: larp.exe nv-profile)",
                 );
             }
+            // The markers' texts as the runtime kept them (the extended output, node for node
+            // in the same order): a list the line no longer holds, or one not matched to ours,
+            // still names its draws by them.
+            let mut contexts: Vec<(u32, Vec<(u32, String)>)> = Vec::new();
+            if let Ok(crumbs1) = dred.GetAutoBreadcrumbsOutput1() {
+                let mut node = crumbs1.pHeadAutoBreadcrumbNode;
+                while let Some(p) = node.as_ref() {
+                    let mut texts = Vec::new();
+                    if !p.pBreadcrumbContexts.is_null() {
+                        let all = std::slice::from_raw_parts(p.pBreadcrumbContexts, p.BreadcrumbContextsCount as usize);
+                        for c in all {
+                            let text = if c.pContextString.is_null() {
+                                String::new()
+                            } else {
+                                c.pContextString.to_string().unwrap_or_default()
+                            };
+                            texts.push((c.BreadcrumbIndex, text));
+                        }
+                    }
+                    contexts.push((p.BreadcrumbCount, texts));
+                    node = p.pNext;
+                }
+            }
             let mut plain = crumbs.pHeadAutoBreadcrumbNode;
+            let mut k = 0usize;
             while let Some(p) = plain.as_ref() {
+                let at = k;
+                k += 1;
                 let done = p.pLastBreadcrumbValue.as_ref().copied().unwrap_or(0);
                 if done < p.BreadcrumbCount && !p.pCommandHistory.is_null() {
                     let history =
@@ -9991,7 +10017,7 @@ impl Host {
                     let list = p.pCommandList.as_ref().map(|l| l.as_raw());
                     let run = runs.iter().find(|r| Some(r.list.as_raw()) == list);
                     // The k-th marker command is the k-th note.
-                    let markers: Vec<(u32, String)> = run.map_or_else(Vec::new, |r| {
+                    let mut markers: Vec<(u32, String)> = run.map_or_else(Vec::new, |r| {
                         let notes = r.notes.lock().unwrap_or_else(|e| e.into_inner());
                         history
                             .iter()
@@ -10004,6 +10030,18 @@ impl Host {
                             })
                             .collect()
                     });
+                    if markers.is_empty()
+                        && let Some((count, texts)) = contexts.get(at)
+                        && *count == p.BreadcrumbCount
+                    {
+                        markers = texts.clone();
+                    }
+                    if let Some(name) = (!p.pCommandListDebugNameW.is_null())
+                        .then(|| p.pCommandListDebugNameW.to_string().unwrap_or_default())
+                        .filter(|n| !n.is_empty())
+                    {
+                        text.push_str(&format!(" ({name})"));
+                    }
                     if done > 0 {
                         text.push_str(&in_flight(history, &markers, done as usize));
                     } else if let Some(r) = run {
