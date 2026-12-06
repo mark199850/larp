@@ -102,6 +102,21 @@ enum Stop {
     Fail(ShaderError),
 }
 
+thread_local! {
+    /// Set by [`with_expansion`] for the lowering it runs: the record layout of the mesh
+    /// expansion ([`super::mesh_expand`]).
+    static EXPANSION: std::cell::Cell<Option<super::mesh_expand::Layout>> = const { std::cell::Cell::new(None) };
+}
+
+/// `f` with a mesh program lowered as compute writing its outputs to the expansion buffer
+/// ([`super::mesh_expand`]) in `layout`.
+pub(super) fn with_expansion<T>(layout: super::mesh_expand::Layout, f: impl FnOnce() -> T) -> T {
+    let before = EXPANSION.replace(Some(layout));
+    let r = f();
+    EXPANSION.set(before);
+    r
+}
+
 pub(crate) fn lower(parts: &Parts) -> Result<Lowered, ShaderError> {
     let _zone = larp_tracy::zone!("shader: lower");
     let mut bad = HashMap::new();
@@ -332,6 +347,9 @@ struct Lower<'a> {
     console_lanes: bool,
     /// Mesh: the thread index in the group (made in the entry block).
     flat: Option<V>,
+    /// Mesh expansion: the record layout and this group's record.
+    expansion: Option<super::mesh_expand::Layout>,
+    expansion_base: Option<V>,
     /// Mesh: IR blocks whose `s_barrier` is left out.
     no_barrier: HashSet<usize>,
     /// A group barrier before every LDS access (a console wave run as two host waves), but where
@@ -2004,6 +2022,99 @@ pub fn set_host_max_wave(lanes: u32) {
     HOST_MAX_WAVE.store(lanes, std::sync::atomic::Ordering::Relaxed);
 }
 
+/// Whether the host GPU runs inline ray queries (D3D12 ray-tracing tier 1.1); see
+/// [`set_host_ray_queries`]. True until the host says otherwise, so an offline translation
+/// is the one a ray-tracing host gets.
+static HOST_RAY_QUERIES: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
+/// The host GPU's answer to whether it runs inline ray queries (D3D12 ray-tracing tier 1.1).
+///
+/// Without them (AMD RDNA 1, RX 5000; GTX 10 and 16) a program with `RayQuery` code makes
+/// no pipeline, and the layer builds no host structures, so nothing would trace them anyway:
+/// the listed walks keep their console code instead of becoming host queries
+/// ([`super::sites`]), and every ray-tracing node test answers that the ray enters no box and
+/// hits no triangle ([`host_ray_queries`]). The title's rays then find nothing: shadow rays
+/// reach the light, the rest see the sky, as on a Linux RDNA 1 card whose driver has no node
+/// test. Before this the passes that trace were dropped and left their images unwritten,
+/// which blanked the lit scene near the camera.
+pub fn set_host_ray_queries(on: bool) {
+    HOST_RAY_QUERIES.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// See [`set_host_ray_queries`].
+pub fn host_ray_queries() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_RAY_QUERIES.get() {
+        return on;
+    }
+    HOST_RAY_QUERIES.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Barycentrics without host support (after VIctory-xmem-RDNA1 ad503e2 and
+/// cyberclanker/victory-rhi 30438d1): AMD RDNA 1 on Windows reports no
+/// `D3D12_OPTIONS3.BarycentricsSupported`, and the driver refuses every pipeline whose pixel
+/// shader uses `SV_Barycentrics` or `GetAttributeAtVertex` (E_INVALIDARG). With this on, a pixel
+/// shader reads them from [`BARY_NAME`] inputs in rows [`BARY_ROW`] and the one after, which
+/// the geometry stage `barygs.rs` writes. Part of the translation: the shader cache keys on it.
+static PASSED_BARY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// The semantic of the barycentrics a geometry stage passes.
+pub const BARY_NAME: &str = "LARPBARY";
+/// The first of the two rows they take: the last two a signature has, out of the title's way.
+pub const BARY_ROW: u32 = 30;
+
+/// Tells the translator that the host gives pixel shaders no barycentrics.
+pub fn set_passed_barycentrics(on: bool) {
+    PASSED_BARY.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// See [`set_passed_barycentrics`].
+pub fn passed_barycentrics() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_PASSED_BARY.get() {
+        return on;
+    }
+    PASSED_BARY.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// The semantic of the corners' values of an attribute the pixel shader reads per vertex
+/// (`GetAttributeAtVertex` needs host barycentrics too), which the geometry stage passes
+/// as constant inputs with the barycentrics: one element a corner, at the source element's
+/// columns, in a row of its own that no other input has. Its semantic index names the
+/// source ([`vertex_value_index`]).
+pub const VTX_NAME: &str = "LARPVTX";
+
+/// The semantic index of corner `k`'s value of the element at `row`, `col`.
+pub fn vertex_value_index(row: u32, col: u8, k: u8) -> u32 {
+    (row * 4 + u32::from(col)) * 4 + u32::from(k)
+}
+
+/// The source of a [`VTX_NAME`] element: row, column, corner.
+pub fn vertex_value_source(index: u32) -> (u32, u8, u8) {
+    (index / 16, ((index / 4) % 4) as u8, (index % 4) as u8)
+}
+
+/// `LARP_BARY_FLAT=1` (with passed barycentrics): a per-vertex attribute read
+/// (`GetAttributeAtVertex`) gives the provoking vertex's value, flat across the triangle,
+/// instead of the corner's value passed in a [`VTX_NAME`] input. Without it a read that
+/// cannot be passed so (16-bit, or no row left below [`BARY_ROW`]) is flat as well.
+pub fn bary_flat() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("LARP_BARY_FLAT").is_some_and(|v| v == "1"))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// A test's choice for [`passed_barycentrics`], for its thread only.
+    pub(super) static TEST_PASSED_BARY: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+thread_local! {
+    /// A test's choice for [`host_ray_queries`], for its thread only.
+    pub(super) static TEST_RAY_QUERIES: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
 thread_local! {
     /// See [`take_needs`].
     static NEEDS: std::cell::RefCell<Vec<usize>> = const { std::cell::RefCell::new(Vec::new()) };
@@ -2789,6 +2900,8 @@ impl<'a> Lower<'a> {
             halves,
             wave_base: None,
             flat: None,
+            expansion: EXPANSION.get(),
+            expansion_base: None,
             no_barrier,
             half_outputs: half_outputs(&x.native.io, &x.outputs),
             mask_data: match x.native.stage {
@@ -3613,6 +3726,12 @@ impl<'a> Lower<'a> {
         let root_uavs = self.s.root_uavs.iter().map(|r| r.0).collect();
         let cmp_samplers = self.s.cmp_samplers;
         let wave_size = self.s.wave_size;
+        // The expansion is a compute program: no mesh outputs.
+        if self.expansion.is_some() {
+            self.s.mesh = None;
+            self.s.outputs.clear();
+            self.s.prims.clear();
+        }
         let dxil = {
             let _zone = larp_tracy::zone!("shader: write DXIL");
             self.s.finish()
@@ -3920,6 +4039,9 @@ impl<'a> Lower<'a> {
         if index > 1 {
             return Val::Missing("pull-model barycentrics");
         }
+        if passed_barycentrics() {
+            return self.passed_barycentric(mode, index);
+        }
         // One element per interpolation mode (the console's own, if its
         // signature declares one): DXIL allows two.
         let bary = |e: &SigElement| e.kind == 28;
@@ -3959,6 +4081,46 @@ impl<'a> Lower<'a> {
         e.row = None;
         e.interp = mode;
         self.s.flags |= flags::BARYCENTRICS;
+        self.load_any_input(id, index + 1)
+    }
+
+    /// As [`Self::barycentric`] without host support ([`passed_barycentrics`]): an ordinary
+    /// input of [`BARY_NAME`] in row `BARY_ROW + n`, `n` counting the elements as they come
+    /// (the geometry stage writes both rows alike; the pixel shader's own mode, centroid or
+    /// sample, interpolates them).
+    fn passed_barycentric(&mut self, mode: u8, index: u8) -> Val {
+        let bary = |e: &SigElement| e.name == BARY_NAME;
+        let id = match self
+            .s
+            .inputs
+            .iter()
+            .position(|e| bary(e) && (e.interp == mode || e.usage == 0))
+        {
+            Some(id) => id,
+            None => {
+                let n = self.s.inputs.iter().filter(|e| bary(e)).count() as u32;
+                if n >= 2 {
+                    return Val::Missing("barycentrics of a third interpolation mode");
+                }
+                if self.s.inputs.iter().any(|e| e.row.is_some_and(|r| r == BARY_ROW + n)) {
+                    return Val::Missing("a pixel input in the passed barycentrics' rows");
+                }
+                self.s.inputs.push(SigElement {
+                    name: BARY_NAME.into(),
+                    index: n,
+                    kind: 0,
+                    comp: 9,
+                    interp: mode,
+                    row: Some(BARY_ROW + n),
+                    col: 0,
+                    cols: 3,
+                    usage: 0,
+                    half: false,
+                });
+                self.s.inputs.len() - 1
+            }
+        };
+        self.s.inputs[id].interp = mode;
         self.load_any_input(id, index + 1)
     }
 
@@ -6120,6 +6282,10 @@ impl<'a> Lower<'a> {
     // counts if that shows in frame time.
     fn mesh_prologue(&mut self, mut mesh: super::shader::Mesh) -> Result<(), Why> {
         let threads = self.s.threads.expect("mesh")[0];
+        if let Some(layout) = self.expansion {
+            self.expansion_prologue(layout, threads);
+            return Ok(());
+        }
         if mesh.topology != 2 {
             return Err("a mesh shader not drawing triangles");
         }
@@ -6179,6 +6345,65 @@ impl<'a> Lower<'a> {
             );
             self.end_guarded(at, &[]);
         }
+        Ok(())
+    }
+
+    /// Mesh expansion: this group's record, with every primitive culled and
+    /// every vertex unwritten until a lane exports it.
+    fn expansion_prologue(&mut self, layout: super::mesh_expand::Layout, threads: u32) {
+        use super::mesh_expand::{CULLED, write};
+        let Val::I32(group) = self.compute_id("groupId.i32", 94, 0) else { unreachable!() };
+        let base = layout.group_base(&mut self.s, group);
+        self.expansion_base = Some(base);
+        let lane = self.mesh_thread();
+        if layout.head != 0 {
+            // No counts until the program's allocation request writes them
+            // (lane 0 here; the request comes later in program order).
+            let zero = self.s.m.i32(0);
+            let first = self.s.m.cmp(self.cur, pred::EQ, lane, zero);
+            let guarded = self.begin_guarded(Some(first));
+            let header = layout.header_at(base);
+            let none = self.s.m.i32(super::mesh_expand::NO_COUNTS);
+            write(&mut self.s, self.cur, header, none);
+            self.end_guarded(guarded, &[]);
+        }
+        for (is_vertex, count) in [(false, layout.primitives), (true, layout.vertices)] {
+            let culled = self.s.m.i32(CULLED);
+            for start in (0..count).step_by(threads.max(1) as usize) {
+                let first = self.s.m.i32(start);
+                let index = self.s.m.bin(self.cur, Bin::Add, lane, first);
+                let guard = (start + threads > count).then(|| {
+                    let count = self.s.m.i32(count);
+                    self.s.m.cmp(self.cur, pred::IULT, index, count)
+                });
+                let guarded = self.begin_guarded(guard);
+                let address = if is_vertex {
+                    layout.vertex_at(&mut self.s, self.cur, base, index)
+                } else {
+                    layout.primitive_at(&mut self.s, self.cur, base, index)
+                };
+                if is_vertex {
+                    layout.clear_vertex(&mut self.s, self.cur, address);
+                } else {
+                    write(&mut self.s, self.cur, address, culled);
+                }
+                self.end_guarded(guarded, &[]);
+            }
+        }
+    }
+
+    /// Mesh expansion: the counts of an allocation request (m0 = vertices |
+    /// primitives << 12), which the console's hardware drops exports past,
+    /// kept in the group record's header for the drawing vertex shader
+    /// (`mesh_expand::honour_counts`).
+    fn expansion_counts(&mut self, inst: &Inst) -> Result<(), Why> {
+        let layout = self.expansion.expect("guarded by the caller");
+        let m0 = inst.read(Reg::S(crate::ir::M0)).ok_or("an allocation request without m0")?;
+        let counts = self.i32_of(m0)?;
+        let base = self.expansion_base.ok_or("an allocation request before the expansion prologue")?;
+        let header = layout.header_at(base);
+        super::mesh_expand::write(&mut self.s, self.cur, header, counts);
+        super::mesh_expand::COUNTS_WRITTEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         Ok(())
     }
 
@@ -7271,6 +7496,13 @@ impl<'a> Lower<'a> {
                 self.s
                     .op(self.cur, "barrier", Attr::NoDuplicate, void, 80, &[mode]);
                 Ok(())
+            }
+            Fields::Sopp { imm }
+                if name == "s_sendmsg"
+                    && imm & 0xF == GS_ALLOC_REQ
+                    && self.expansion.is_some_and(|l| l.head != 0) =>
+            {
+                self.expansion_counts(inst)
             }
             Fields::Sopp { .. } => Ok(()),
             Fields::Smem { .. } => self.smem(inst, (b, i)),
@@ -12480,6 +12712,46 @@ impl<'a> Lower<'a> {
         Ok(())
     }
 
+    /// Corner `k`'s value of channel `col` of input element `id`, from its [`VTX_NAME`]
+    /// element (made in the lowest row no input has), as a float; `None` where it cannot be
+    /// passed so.
+    fn passed_vertex_value(&mut self, id: usize, col: u8, k: u8) -> Option<V> {
+        let src = self.s.inputs[id].clone();
+        let row = src.row?;
+        if src.half || src.comp == 1 || src.kind != 0 || k > 2 {
+            return None;
+        }
+        let index = vertex_value_index(row, src.col, k);
+        let at = match self
+            .s
+            .inputs
+            .iter()
+            .position(|e| e.name == VTX_NAME && e.index == index)
+        {
+            Some(at) => at,
+            None => {
+                let free = (0..BARY_ROW).find(|&r| !self.s.inputs.iter().any(|e| e.row == Some(r)))?;
+                self.s.inputs.push(SigElement {
+                    name: VTX_NAME.into(),
+                    index,
+                    kind: 0,
+                    comp: src.comp,
+                    interp: 1,
+                    row: Some(free),
+                    col: src.col,
+                    cols: src.cols,
+                    usage: 0,
+                    half: false,
+                });
+                self.s.inputs.len() - 1
+            }
+        };
+        let Val::I32(bits) = self.load_any_input(at, col) else {
+            return None;
+        };
+        Some(self.s.m.cast(self.s.entry, Cast::Bitcast, bits, self.s.t.f32))
+    }
+
     /// Whether the program reads attribute row `row` per vertex (an
     /// interpolation with computed barycentrics, or P10 or P20): then its
     /// element is declared constant and read with `attributeAtVertex`.
@@ -12524,12 +12796,12 @@ impl<'a> Lower<'a> {
                 _ => Err("an input"),
             };
         };
-        let v0 = self.vertex_input(id, col, 0);
+        let v0 = self.vertex_input(id, col, 0)?;
         let c = self.cur;
         let mut acc = p0.then_some(v0);
         for (k, w) in [(1, i), (2, j)] {
             let Some(w) = w else { continue };
-            let vk = self.vertex_input(id, col, k);
+            let vk = self.vertex_input(id, col, k)?;
             let d = self.s.m.bin(c, Bin::Sub, vk, v0);
             acc = Some(match acc {
                 Some(a) => self.fmad(w, d, a),
@@ -12542,7 +12814,21 @@ impl<'a> Lower<'a> {
 
     /// Vertex `k` (0 the provoking vertex, as `barycentric` orders them)
     /// of a constant input element's channel, as a float.
-    fn vertex_input(&mut self, id: usize, col: u8, k: u8) -> V {
+    fn vertex_input(&mut self, id: usize, col: u8, k: u8) -> Result<V, Why> {
+        if passed_barycentrics() {
+            // `GetAttributeAtVertex` needs host barycentrics like `SV_Barycentrics`: the
+            // corner's value comes from the geometry stage, or, where it cannot, the
+            // provoking vertex's (the element's own value, flat).
+            if !bary_flat()
+                && let Some(v) = self.passed_vertex_value(id, col, k)
+            {
+                return Ok(v);
+            }
+            let Val::I32(bits) = self.load_any_input(id, col) else {
+                return Err("an input");
+            };
+            return Ok(self.s.m.cast(self.s.entry, Cast::Bitcast, bits, self.s.t.f32));
+        }
         let e = &mut self.s.inputs[id];
         e.usage |= 1 << col;
         let int = e.comp != 9;
@@ -12567,11 +12853,11 @@ impl<'a> Lower<'a> {
             137,
             &args,
         );
-        if int {
+        Ok(if int {
             self.s.m.cast(entry, Cast::Bitcast, v, self.s.t.f32)
         } else {
             v
-        }
+        })
     }
 
     /// `x` (an f16 in the low bits) as the low half of VGPR `reg`: 16-bit
@@ -14146,6 +14432,38 @@ impl<'a> Lower<'a> {
             (true, false) => ("storeVertexOutput", 171),
             (true, true) => ("storePrimitiveOutput", 172),
         };
+        // Mesh expansion: the lane's vertex in the group's record, and the flags that say
+        // its position (and clip distances) were written.
+        let expanded = if let Some(layout) = self.expansion {
+            if primitive {
+                return Err("primitive attributes in mesh expansion");
+            }
+            let index = self.mesh_thread();
+            let base = self.expansion_base.ok_or("an export before the expansion prologue")?;
+            let vertex = layout.vertex_at(&mut self.s, self.cur, base, index);
+            if e.target == Target::Position(0) && !stores.is_empty() {
+                if stores.len() != 4 {
+                    return Err("a partial position export in mesh expansion");
+                }
+                let written = self.s.m.i32(1);
+                super::mesh_expand::write(&mut self.s, self.cur, vertex, written);
+            }
+            if e.target == Target::Position(1) && layout.clip_columns != 0 {
+                if stores.len() != usize::from(layout.clip_columns) {
+                    return Err("a partial clip distance export in mesh expansion");
+                }
+                // Position and clip exports can be on different paths: a
+                // vertex is readable once both flags are written.
+                let four = self.s.m.i32(4);
+                let marker = self.s.m.bin(self.cur, Bin::Add, vertex, four);
+                let written = self.s.m.i32(1);
+                super::mesh_expand::write(&mut self.s, self.cur, marker, written);
+            }
+            Some((layout, vertex))
+        } else {
+            None
+        };
+        let mut expanded_stores: Vec<(u32, V)> = Vec::new();
         for (id, col, value, half) in stores {
             let mut x = self.i32_of(value)?;
             if let Some(high) = half {
@@ -14163,6 +14481,11 @@ impl<'a> Lower<'a> {
             }
             let el = &mut elements(self, primitive)[id];
             el.usage |= 1 << col;
+            if let Some((layout, _)) = expanded {
+                expanded_stores.push((layout.component(el, col), x));
+                continue;
+            }
+            let el = &mut elements(self, primitive)[id];
             let (suffix, x) = match el.comp {
                 9 if half.is_some() => (".f32", self.as_float(x)),
                 9 => {
@@ -14192,6 +14515,29 @@ impl<'a> Lower<'a> {
                 opcode,
                 &args,
             );
+        }
+        if let Some((_, vertex)) = expanded
+            && !expanded_stores.is_empty()
+        {
+            // Consecutive dwords in one store of up to four.
+            expanded_stores.sort_unstable_by_key(|&(offset, _)| offset);
+            let mut i = 0;
+            while i < expanded_stores.len() {
+                let base = expanded_stores[i].0;
+                let mut words = [expanded_stores[i].1; 4];
+                let mut count = 1usize;
+                while count < 4
+                    && i + count < expanded_stores.len()
+                    && expanded_stores[i + count].0 == base + (count as u32) * 4
+                {
+                    words[count] = expanded_stores[i + count].1;
+                    count += 1;
+                }
+                let offset = self.s.m.i32(base);
+                let at = self.s.m.bin(self.cur, Bin::Add, vertex, offset);
+                super::mesh_expand::write_words(&mut self.s, self.cur, at, &words[..count]);
+                i += count;
+            }
         }
         self.end_guarded(at, &[]);
         Ok(())
@@ -14240,6 +14586,22 @@ impl<'a> Lower<'a> {
                 culled = self.s.m.bin(c, Bin::Or, culled, past);
             }
             *slot = i;
+        }
+        if let Some(layout) = self.expansion {
+            // The corners packed again, ten bits each, or culled.
+            let base = self.expansion_base.ok_or("a primitive export before the expansion prologue")?;
+            let mut packed = indices[0];
+            for (k, &i) in indices.iter().enumerate().skip(1) {
+                let shift = self.s.m.i32(10 * k as u32);
+                let at = self.s.m.bin(c, Bin::Shl, i, shift);
+                packed = self.s.m.bin(c, Bin::Or, packed, at);
+            }
+            let addr = layout.primitive_at(&mut self.s, c, base, flat);
+            let invalid = self.s.m.i32(super::mesh_expand::CULLED);
+            let packed = self.s.m.select(c, culled, invalid, packed);
+            super::mesh_expand::write(&mut self.s, c, addr, packed);
+            self.end_guarded(at, &[]);
+            return Ok(());
         }
         let mut args = vec![flat];
         for i in indices {

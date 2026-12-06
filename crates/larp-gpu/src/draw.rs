@@ -2929,6 +2929,14 @@ impl State {
     /// False if the draw or dispatch must not run: a root SRV it reads
     /// could not be given a view.
     pub(crate) fn bind(&mut self, list: &HostList, p: &HostPipeline, compute: bool) -> bool {
+        self.bind_from(list, p, compute, compute)
+    }
+
+    /// [`Self::bind`] with the title's state read from its compute side (`title_compute`) or
+    /// its graphics side, apart from the host side the pipeline binds to (`compute`): a mesh
+    /// expansion runs the title's mesh draw state as a host compute pass
+    /// (`crate::mesh_expansion`).
+    fn bind_from(&mut self, list: &HostList, p: &HostPipeline, compute: bool, title_compute: bool) -> bool {
         let _zone = larp_tracy::zone_fine!("draw: bind (pipeline, roots, tables)");
         // The pass that gave a depth plane what shaders wrote to its twin
         // (`HostList::twin_out`) left the list with state of its own.
@@ -2943,7 +2951,7 @@ impl State {
         let l = &list.list;
         CAST_USE.with_borrow_mut(CastUse::clear);
         #[cfg(feature = "diagnostics")]
-        self.watch_picks(p, compute);
+        self.watch_picks(p, title_compute);
         // Heaps first: a root signature with directly indexed heaps must be
         // set after them.
         if self.host_heaps != self.heaps {
@@ -2996,6 +3004,9 @@ impl State {
                 crate::bvh::walker_bound(&stage.shader.hash);
             }
             if stage.walks_listed {
+                if crate::rt::walk_dropped(&stage.shader.hash, true) {
+                    return false;
+                }
                 crate::rt::walks_bound(&stage.shader.hash);
             }
             // Structures it picks from the view heap: kept for the list, or the dispatch is
@@ -3006,6 +3017,9 @@ impl State {
             // A program that reads title memory by address and traces no host structure walks
             // the console's structures, which nothing builds.
             if plan.memory && !plan.structures {
+                if crate::rt::walk_dropped(&stage.shader.hash, stage.walks_listed) {
+                    return false;
+                }
                 crate::rt::walks_unbuilt(&stage.shader.hash);
             }
             STORES.set(t.stores);
@@ -3016,7 +3030,7 @@ impl State {
             let mut made = std::mem::take(&mut self.scratch.made);
             made.clear();
             let list_view = if plan.lists {
-                match self.table_lists(list, t, plan, compute, &mut made) {
+                match self.table_lists(list, t, plan, title_compute, &mut made) {
                     Some(view) => Some(view),
                     None => {
                         made.clear();
@@ -3029,7 +3043,7 @@ impl State {
                 if !plan.table_used.is_empty() {
                     crate::descriptor::host::drawstat::add(crate::descriptor::host::drawstat::LIST_NONE, 1);
                 }
-                self.sampler_tables(list, &plan.table_used, compute);
+                self.sampler_tables(list, &plan.table_used, title_compute);
                 None
             };
             #[cfg(feature = "diagnostics")]
@@ -3051,7 +3065,7 @@ impl State {
                 // by address written (every one was, each list: GBs a frame compared on the
                 // CPU).
                 let writes = writes && t.stores_by_address;
-                let Some(ready) = self.memory_ready(list, compute, writes) else {
+                let Some(ready) = self.memory_ready(list, title_compute, writes) else {
                     once!("draw: dropped, its shader reads title memory by address and no view heap holds its views");
                     return false;
                 };
@@ -3065,7 +3079,7 @@ impl State {
                 values.resize(dwords as usize, 0);
                 for u in &t.host.user_data {
                     if u.root == RootType::Other(larp_shader::emit::USER_VIEW_BIAS) {
-                        let roots = if compute { &self.compute } else { &self.graphics };
+                        let roots = if title_compute { &self.compute } else { &self.graphics };
                         values[u.index as usize] = view_bias(roots, &self.upload_blocks, u.slot, |a| {
                             self.memo.find(a, 1, Asker::ViewBias)
                         });
@@ -3073,7 +3087,7 @@ impl State {
                     }
                     if let RootType::Other(kind) = u.root {
                         values[u.index as usize] =
-                            self.host_word(compute, kind, u.slot, u.dword, memory.as_ref());
+                            self.host_word(title_compute, kind, u.slot, u.dword, memory.as_ref());
                         continue;
                     }
                     let listed = made
@@ -3081,7 +3095,7 @@ impl State {
                         .find(|m| m.0 == u.slot && u.root == RootType::Table);
                     values[u.index as usize] = match listed {
                         Some(&(_, offset)) => offset,
-                        None => self.user_value(compute, u.slot, u.root, u.dword),
+                        None => self.user_value(title_compute, u.slot, u.root, u.dword),
                     };
                 }
                 // SAFETY: an open list; `values` covers the parameter.
@@ -3107,7 +3121,7 @@ impl State {
                         // query traces (`crate::rt`).
                         let k = u32::from(slot - larp_shader::emit::sites::SLOT_RTAS);
                         let title = plan.structure_user[k as usize]
-                            .and_then(|(slot, dword)| self.structure_view_address(compute, slot, dword));
+                            .and_then(|(slot, dword)| self.structure_view_address(title_compute, slot, dword));
                         let Some((gpu, array)) = crate::rt::structure(list, title, &stage.shader.hash, k) else {
                             return false;
                         };
@@ -3149,7 +3163,7 @@ impl State {
                         }
                         continue;
                     }
-                    let Some(&Root::View(address, size)) = self.roots_ref(compute).get(usize::from(slot))
+                    let Some(&Root::View(address, size)) = self.roots_ref(title_compute).get(usize::from(slot))
                     else {
                         once!(slot, "root view: a shader reads one the title did not set");
                         // A root view left unset is undefined: zeros.
@@ -3216,7 +3230,7 @@ impl State {
                     }
                     continue;
                 }
-                let address = match self.roots_ref(compute).get(usize::from(slot)) {
+                let address = match self.roots_ref(title_compute).get(usize::from(slot)) {
                     Some(&Root::View(address, _)) => Some(address),
                     _ => {
                         once!(slot, "root view: a shader writes through one the title did not set");
@@ -4738,6 +4752,21 @@ impl State {
         };
         #[cfg(feature = "diagnostics")]
         self.trace("mesh", x, 0);
+        // A host without mesh shaders: the pipeline's expansion (`crate::mesh_expansion`).
+        if let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This)
+            && let Some(m) = &p.mesh_draw
+        {
+            let ran = !crate::pipeline::is_skipped(self.pipeline as This) && self.draw_expanded(list, p, m, Ok(x));
+            self.queried(list, ran);
+            if ran {
+                DRAWN.fetch_add(1, Ordering::Relaxed);
+            } else {
+                DROPPED.fetch_add(1, Ordering::Relaxed);
+                #[cfg(feature = "diagnostics")]
+                dropped(self.pipeline);
+            }
+            return;
+        }
         let ran = self.prepare_for(list, false, true)
             && match list.list.cast::<ID3D12GraphicsCommandList6>() {
                 Ok(l6) => {
@@ -4770,6 +4799,75 @@ impl State {
             #[cfg(feature = "diagnostics")]
             dropped(self.pipeline);
         }
+    }
+
+    /// A mesh draw of a pipeline expanded for a host without mesh shaders
+    /// (`crate::mesh_expansion`): of `Ok(groups)`, or `Err(address)` of the title's one
+    /// indirect record. The expansion pass is bound with the title's graphics bindings (those
+    /// of the mesh stage), the draw with the pixel stage's. False if nothing was drawn.
+    fn draw_expanded(
+        &mut self,
+        list: &HostList,
+        p: &HostPipeline,
+        m: &crate::pipeline::host::MeshDraw,
+        work: crate::mesh_expansion::Work,
+    ) -> bool {
+        use crate::mesh_expansion as me;
+        if work == Ok(0) {
+            return true;
+        }
+        let part = me::part();
+        if part == me::Part::Direct && work.is_err() {
+            me::FAILED.fetch_add(1, Ordering::Relaxed);
+            return false;
+        }
+        let ran = (|| {
+            let d = me::Draw::begin(list, work, m.group_bytes, m.group_vertices, || {
+                Some((host_signature(2, 12)?, host_signature(0, 16)?))
+            })?;
+            if work.is_err() {
+                // Our arguments pass bound its own compute pipeline and root signature.
+                self.host_pipeline = 0;
+                self.host_roots[1] = 0;
+            }
+            if !self.bind_from(list, &m.expansion, true, false) {
+                return None;
+            }
+            let records = d.records();
+            // SAFETY: an open list with the expansion pass bound; the buffer lives while the
+            // list keeps it.
+            unsafe { list.list.SetComputeRootUnorderedAccessView(m.uav, records) };
+            #[cfg(feature = "diagnostics")]
+            list.note_op(|| self.op_text(format!("expanded mesh {work:?}"), true));
+            d.dispatch(list);
+            d.for_reads(list);
+            if part == me::Part::Pass {
+                return Some(());
+            }
+            if !self.bind(list, p, false) {
+                return None;
+            }
+            self.targets_used(list);
+            // SAFETY: as above, with the draw bound.
+            unsafe { list.list.SetGraphicsRootShaderResourceView(m.srv, records) };
+            #[cfg(not(feature = "diagnostics"))]
+            list.note_program(|| self.program_text("expanded mesh"));
+            d.draw(list, m.group_vertices);
+            {
+                static FIRST: std::sync::Once = std::sync::Once::new();
+                FIRST.call_once(|| tracing::info!(pipeline = %p.name, ?work, "first expanded mesh draw"));
+            }
+            Some(())
+        })()
+        .is_some();
+        if !ran {
+            me::FAILED.fetch_add(1, Ordering::Relaxed);
+        }
+        // The draw set a triangle list.
+        if self.topology_set {
+            self.set_topology(list, self.topology);
+        }
+        ran
     }
 
     fn roots_ref(&self, compute: bool) -> &Vec<Root> {
@@ -6530,6 +6628,24 @@ impl State {
             },
             None => None,
         };
+        // A host without mesh shaders: the pipeline's expansion (`crate::mesh_expansion`).
+        if kind == MESH
+            && let Some(m) = &p.mesh_draw
+        {
+            if max != 1 || counter.is_some() || stride < 12 || args.offset(arguments) % 4 != 0 {
+                why("expanded mesh: only one 4-byte aligned record without a count runs");
+                return false;
+            }
+            args.refresh(list, arguments, len, Ask::sized(Who::Indirect, len));
+            list.keep(&args.buffer);
+            let source = args.gpu(arguments);
+            if !self.draw_expanded(list, p, m, Err(source)) {
+                why("expanded mesh draw not recorded");
+                return false;
+            }
+            DRAWN.fetch_add(1, Ordering::Relaxed);
+            return true;
+        }
         let Some(signature) = matches!(kind, DRAW | INDEXED | DISPATCH | MESH)
             .then(|| host_signature(kind, stride))
             .flatten()

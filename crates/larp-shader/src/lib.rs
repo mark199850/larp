@@ -51,6 +51,7 @@ pub fn sources() -> &'static [&'static str] {
         include_str!("dxbc.rs"),
         include_str!("dxil.rs"),
         include_str!("emit/alike.rs"),
+        include_str!("emit/barygs.rs"),
         include_str!("emit/bitcode.rs"),
         include_str!("emit/bitcode/opt.rs"),
         include_str!("emit/bitcode/pairs.rs"),
@@ -63,6 +64,7 @@ pub fn sources() -> &'static [&'static str] {
         include_str!("emit/intersect.rs"),
         include_str!("emit/lower.rs"),
         include_str!("emit/made.rs"),
+        include_str!("emit/mesh_expand.rs"),
         include_str!("emit/mod.rs"),
         include_str!("emit/own_bits.rs"),
         include_str!("emit/rect.rs"),
@@ -90,6 +92,7 @@ pub fn sources() -> &'static [&'static str] {
 /// The switches the translation of a shader reads (`LARP_...`): part of
 /// what a kept translation was made with.
 pub const SWITCHES: &[&str] = &[
+    "LARP_BARY_FLAT",
     "LARP_BVH_FENCES",
     "LARP_HOST_WAVE",
     "LARP_JOIN_EDGES",

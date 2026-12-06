@@ -84,6 +84,7 @@ mod indirect;
 pub mod list;
 #[cfg(feature = "diagnostics")]
 mod loopreport;
+mod mesh_expansion;
 pub mod object;
 pub mod overlay;
 mod output_mode;

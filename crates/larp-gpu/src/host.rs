@@ -740,13 +740,117 @@ fn notes_on() -> bool {
 /// memory a fault report's address lay in: the report lists every range
 /// that ever held the address, with the times it was bound and unbound.
 pub(crate) fn note_buffer(what: &'static str, buffer: &ID3D12Resource, size: u64) {
-    if size < (1 << 20) || !notes_on() {
+    // With `LARP_D3D12_DRED` every buffer goes in the list a fault report looks its address up
+    // in ([`noted_near`]), whatever its size.
+    let listed = dred_on();
+    if !listed && (size < (1 << 20) || !notes_on()) {
         return;
     }
     // SAFETY: a plain query of a buffer.
     let at = unsafe { buffer.GetGPUVirtualAddress() };
-    tracing::debug!(what, size, at = format_args!("{at:#x}"), "noted host objects: a buffer made");
-    Gone::attach(buffer, what, format!("size={size} at={at:#x}"));
+    if size >= (1 << 20) && notes_on() {
+        tracing::debug!(what, size, at = format_args!("{at:#x}"), "noted host objects: a buffer made");
+    }
+    let id = if listed { noted_made(what, at, size) } else { 0 };
+    let gone = Box::into_raw(Box::new(Gone {
+        methods: &GONE_METHODS,
+        refs: AtomicU32::new(1),
+        what,
+        shape: format!("size={size} at={at:#x}"),
+        noted: (id != 0).then_some((at, id)),
+        #[cfg(feature = "diagnostics")]
+        object: buffer.as_raw() as usize,
+    }));
+    Gone::hand(buffer, &GONE_KEY, gone, what);
+}
+
+/// A buffer in the list of [`noted_near`]: what it is for, its bytes, when it was made and
+/// when the host destroyed it (`crate::host::now_ms`).
+struct Noted {
+    id: u64,
+    what: &'static str,
+    size: u64,
+    made: u64,
+    gone: Option<u64>,
+}
+
+/// The buffers made with `LARP_D3D12_DRED`, by their address on the card: a fault report says
+/// which of them held the faulting address, alive or gone, and which ended just below it.
+/// Each address keeps its last few buffers.
+static NOTED: Mutex<std::collections::BTreeMap<u64, Vec<Noted>>> = Mutex::new(std::collections::BTreeMap::new());
+
+fn noted_made(what: &'static str, at: u64, size: u64) -> u64 {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    let id = NEXT.fetch_add(1, Ordering::Relaxed);
+    let mut noted = NOTED.lock().unwrap_or_else(|e| e.into_inner());
+    let list = noted.entry(at).or_default();
+    if list.len() >= 4 {
+        list.remove(0);
+    }
+    list.push(Noted { id, what, size: size.max(1), made: now_ms(), gone: None });
+    id
+}
+
+fn noted_gone(at: u64, id: u64) {
+    let mut noted = NOTED.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(n) = noted.get_mut(&at).and_then(|l| l.iter_mut().find(|n| n.id == id)) {
+        n.gone = Some(now_ms());
+    }
+}
+
+/// For a fault report: the noted buffers ([`note_buffer`]) whose range holds `va`, alive or
+/// gone, with their times; else the nearest one ending at or below it and the nearest one
+/// starting above it.
+pub(crate) fn noted_near(va: u64) -> String {
+    if !dred_on() {
+        return String::new();
+    }
+    let Ok(noted) = NOTED.try_lock() else {
+        return "; the noted buffers were locked".to_owned();
+    };
+    let now = now_ms();
+    let say = |at: u64, n: &Noted| {
+        let gone = match n.gone {
+            Some(g) => format!("gone {} ms before", now.saturating_sub(g)),
+            None => "alive".to_owned(),
+        };
+        format!(
+            "{} {at:#x}+{:#x} (made {} ms before, {gone})",
+            n.what,
+            n.size,
+            now.saturating_sub(n.made)
+        )
+    };
+    let mut holding = Vec::new();
+    let mut below: Option<(u64, String)> = None;
+    for (&at, list) in noted.range(..=va).rev() {
+        for n in list {
+            let end = at + n.size;
+            if va < end {
+                if holding.len() < 8 {
+                    holding.push(say(at, n));
+                }
+            } else if below.as_ref().is_none_or(|(e, _)| end > *e) {
+                below = Some((end, say(at, n)));
+            }
+        }
+    }
+    let count: usize = noted.values().map(Vec::len).sum();
+    let mut text = format!("; of {count} noted buffers");
+    if holding.is_empty() {
+        text.push_str(" none held it");
+    } else {
+        text.push_str(&format!(" it lay in {holding:?}"));
+    }
+    if let Some((end, s)) = below {
+        text.push_str(&format!("; the nearest below ends {:#x} before it: {s}", va - end));
+    }
+    if let Some((&at, list)) = noted.range(va + 1..).next()
+        && let Some(n) = list.last()
+    {
+        text.push_str(&format!("; the nearest above starts {:#x} after it: {}", at - va, say(at, n)));
+    }
+    text
 }
 
 /// `LARP_NOTE_BUFFERS=1`: as [`note_buffer`], for a host texture of 1 MiB
@@ -785,6 +889,8 @@ struct Gone {
     refs: AtomicU32,
     what: &'static str,
     shape: String,
+    /// Its place in [`NOTED`] (address, id), to mark it gone.
+    noted: Option<(u64, u64)>,
     /// The object, as [`LET_GO`] has it.
     #[cfg(feature = "diagnostics")]
     object: usize,
@@ -816,9 +922,15 @@ impl Gone {
             refs: AtomicU32::new(1),
             what,
             shape,
+            noted: None,
             #[cfg(feature = "diagnostics")]
             object: object.as_raw() as usize,
         }));
+        Gone::hand(object, key, gone, what);
+    }
+
+    /// Hands `gone` (made by `Box::into_raw`) to `object` as its private data under `key`.
+    fn hand(object: &ID3D12Resource, key: &windows::core::GUID, gone: *mut Gone, what: &'static str) {
         // SAFETY: a COM object of ours, its first field its method table;
         // the `IUnknown` made here owns the reference it was made with.
         let unknown = unsafe { windows::core::IUnknown::from_raw(gone.cast()) };
@@ -860,6 +972,12 @@ impl Gone {
         if left == 0 {
             // SAFETY: the last reference: made by `Box::into_raw` in `attach`.
             let gone = unsafe { Box::from_raw(this.cast::<Gone>()) };
+            if let Some((at, id)) = gone.noted {
+                noted_gone(at, id);
+                if !notes_on() {
+                    return left;
+                }
+            }
             #[cfg(feature = "diagnostics")]
             if gone.what == crate::shows::WHAT {
                 crate::shows::gone(gone.object, &gone.shape);
@@ -1258,23 +1376,46 @@ pub(crate) fn removal_context() -> String {
 /// another thread holds the line.
 pub(crate) fn log_removal_context() {
     static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-    if SAID.swap(true, Ordering::Relaxed) {
+    // Set once the first thread has said all of it: another thread that meets the removal
+    // (several lists fail to reset at once) waits for it before it ends the process, which
+    // otherwise cut the report off (RX 5700, 2026-12-06).
+    static DONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if SAID.swap(true, Ordering::AcqRel) {
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !DONE.load(Ordering::Acquire) && std::time::Instant::now() < until {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
         return;
     }
     tracing::error!("device removal: {}", removal_context());
     let line = match LINE.try_lock() {
-        Ok(line) => line,
-        Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+        Ok(line) => Some(line),
+        Err(std::sync::TryLockError::Poisoned(e)) => Some(e.into_inner()),
         Err(std::sync::TryLockError::WouldBlock) => {
             tracing::error!("device removal: the line of flights sent ahead was held by another thread; its flights are not said");
-            return;
+            None
         }
     };
-    let flights = flights_of(&line);
+    let flights = line.as_deref().map(flights_of).unwrap_or_default();
+    // With `LARP_D3D12_DRED`, first: the faulting address and where each list stopped,
+    // whichever path met the removal (a list that failed to reset says no more than that).
+    if dred_on()
+        && let Some(host) = host()
+    {
+        let runs: Vec<&HostList> =
+            flights.iter().flat_map(|f| f.order.iter().map(|&i| f.lists[i].host())).collect();
+        tracing::error!("device removal, device-removed data{}{}", host.removal_data(&runs), last_notes(&runs));
+    }
     if !flights.is_empty() {
         say_flights(&flights, "in the line at the removal", 0, true);
     }
+    DONE.store(true, Ordering::Release);
 }
+
+/// With device-removed data: each host list's notes as it was last closed, by the name it
+/// was given then ([`HostList::close`]).
+static NOTES_BY_NAME: Mutex<std::collections::BTreeMap<String, Vec<Vec<Note>>>> =
+    Mutex::new(std::collections::BTreeMap::new());
 
 /// Time spent in submissions since the last frame-rate line, in
 /// microseconds: preparing them on the CPU (title memory copies, texture
@@ -1866,6 +2007,73 @@ fn create() -> windows::core::Result<Host> {
             );
             larp_shader::emit::set_host_max_wave(effective_wave);
         }
+        // Whether the GPU runs inline ray queries (tier 1.1), before any shader is translated:
+        // without them (AMD RDNA 1, RX 5000) a translation or replacement with `RayQuery` code
+        // makes no pipeline, and the passes that trace were dropped, which blanked the lit
+        // scene near the camera. Their walks are kept and find nothing instead
+        // (`larp_shader::emit::set_host_ray_queries`, `crate::shader_replace`).
+        let mut o5 = D3D12_FEATURE_DATA_D3D12_OPTIONS5::default();
+        let rt_tier = if device
+            .CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS5, (&raw mut o5).cast(), size_of_val(&o5) as u32)
+            .is_ok()
+        {
+            o5.RaytracingTier.0
+        } else {
+            0
+        };
+        // `LARP_RAY_QUERIES=0` takes the same path on a GPU that has them (to compare, or to
+        // bisect a ray-tracing fault).
+        let forced_off = std::env::var("LARP_RAY_QUERIES").is_ok_and(|v| v.trim() == "0");
+        let ray_queries = rt_tier >= D3D12_RAYTRACING_TIER_1_1.0 && !forced_off;
+        larp_shader::emit::set_host_ray_queries(ray_queries);
+        if forced_off {
+            tracing::warn!("host device: inline ray queries switched off (LARP_RAY_QUERIES=0): the title's rays find nothing");
+        } else if ray_queries {
+            tracing::info!(tier = format_args!("{}.{}", rt_tier / 10, rt_tier % 10), "host device: inline ray queries");
+        } else {
+            tracing::warn!(
+                tier = format_args!("{}.{}", rt_tier / 10, rt_tier % 10),
+                "host device: no inline ray queries (ray-tracing tier below 1.1, e.g. AMD RX 5000 / RDNA 1): the \
+                 title's rays are translated to find nothing (no ray-traced shadows, reflections or bounce light), \
+                 and replacement shaders that trace are not used"
+            );
+        }
+        // Barycentrics for pixel shaders (`SV_Barycentrics`, `GetAttributeAtVertex`): AMD
+        // RDNA 1 (RX 5000) reports none, and refused every pipeline whose pixel shader reads
+        // them (E_INVALIDARG; hundreds of the near scene's pipelines). Without them a geometry
+        // stage of ours passes them (`larp_shader::emit::barycentric_gs`, after
+        // VIctory-xmem-RDNA1). `LARP_PASSED_BARY=1|0` forces passing on|off.
+        {
+            let mut o3 = D3D12_FEATURE_DATA_D3D12_OPTIONS3::default();
+            let supported = device
+                .CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS3, (&raw mut o3).cast(), size_of_val(&o3) as u32)
+                .is_ok()
+                && o3.BarycentricsSupported.as_bool();
+            let forced = std::env::var("LARP_PASSED_BARY").ok().and_then(|v| match v.trim() {
+                "1" => Some(true),
+                "0" => Some(false),
+                _ => None,
+            });
+            // Off unless asked: on an RX 5700 (Windows 10) the GPU faulted within seconds of
+            // gameplay with the geometry stage on, and played on without it (2026-12-06,
+            // LARP_PASSED_BARY=0 against LARP_MESH_EXPANSION=0); those pipelines are refused.
+            let passed = forced.unwrap_or(false);
+            if passed {
+                tracing::warn!(
+                    supported,
+                    ?forced,
+                    "host device: no pixel-shader barycentrics; a geometry stage passes them (LARP_PASSED_BARY=1)"
+                );
+            } else if !supported {
+                tracing::warn!(
+                    "host device: no pixel-shader barycentrics; pipelines whose pixel shader reads them are refused \
+                     (LARP_PASSED_BARY=1 passes them from a geometry stage, which faulted an RX 5700)"
+                );
+            } else {
+                tracing::info!(supported, ?forced, "host device: pixel-shader barycentrics");
+            }
+            larp_shader::emit::set_passed_barycentrics(passed);
+        }
         let messages = debug
             .then(|| device.cast::<ID3D12InfoQueue>().ok())
             .flatten();
@@ -2058,6 +2266,9 @@ pub(crate) struct HostList {
     /// Device-local scratch buffer for clamped indirect arguments (`indirect`),
     /// grown to the largest indirect execution recorded on the list.
     indirect_args: Mutex<Option<(ID3D12Resource, u64)>>,
+    /// The scratch buffer of this recording's expanded mesh draws and the states it left its
+    /// parts in (`crate::mesh_expansion`), given back to the common state at the close.
+    pub(crate) mesh_slot: Mutex<Option<crate::mesh_expansion::Slot>>,
     /// A device-local buffer constant buffer views of the list read, filled by copies on the card ([`HostList::card_constants`]):
     /// the buffer, the bytes used, and whether it is in the constant buffer
     /// state (it decays to the common state when a submission has run).
@@ -6304,6 +6515,7 @@ impl Host {
                 budget: OnceLock::new(),
                 card_budget: OnceLock::new(),
                 indirect_args: Mutex::default(),
+                mesh_slot: Mutex::default(),
                 card_constants: Mutex::default(),
                 card_reads: Mutex::default(),
                 repeat: std::sync::atomic::AtomicU8::new(0),
@@ -9849,6 +10061,7 @@ impl Host {
                 }
                 text.push_str(&crate::shadow::near(va));
                 text.push_str(&crate::descriptor::host::near_heaps(va));
+                text.push_str(&noted_near(va));
             }
             // The plain output: the extended one (with marker texts) came
             // back without stopped lists on this host.
@@ -9889,8 +10102,34 @@ impl Host {
                      lists (on NVIDIA check the shader heap: larp.exe nv-profile)",
                 );
             }
+            // The markers' texts as the runtime kept them (the extended output, node for node
+            // in the same order): a list the line no longer holds, or one not matched to ours,
+            // still names its draws by them.
+            let mut contexts: Vec<(u32, Vec<(u32, String)>)> = Vec::new();
+            if let Ok(crumbs1) = dred.GetAutoBreadcrumbsOutput1() {
+                let mut node = crumbs1.pHeadAutoBreadcrumbNode;
+                while let Some(p) = node.as_ref() {
+                    let mut texts = Vec::new();
+                    if !p.pBreadcrumbContexts.is_null() {
+                        let all = std::slice::from_raw_parts(p.pBreadcrumbContexts, p.BreadcrumbContextsCount as usize);
+                        for c in all {
+                            let text = if c.pContextString.is_null() {
+                                String::new()
+                            } else {
+                                c.pContextString.to_string().unwrap_or_default()
+                            };
+                            texts.push((c.BreadcrumbIndex, text));
+                        }
+                    }
+                    contexts.push((p.BreadcrumbCount, texts));
+                    node = p.pNext;
+                }
+            }
             let mut plain = crumbs.pHeadAutoBreadcrumbNode;
+            let mut k = 0usize;
             while let Some(p) = plain.as_ref() {
+                let at = k;
+                k += 1;
                 let done = p.pLastBreadcrumbValue.as_ref().copied().unwrap_or(0);
                 if done < p.BreadcrumbCount && !p.pCommandHistory.is_null() {
                     let history =
@@ -9902,7 +10141,7 @@ impl Host {
                     let list = p.pCommandList.as_ref().map(|l| l.as_raw());
                     let run = runs.iter().find(|r| Some(r.list.as_raw()) == list);
                     // The k-th marker command is the k-th note.
-                    let markers: Vec<(u32, String)> = run.map_or_else(Vec::new, |r| {
+                    let mut markers: Vec<(u32, String)> = run.map_or_else(Vec::new, |r| {
                         let notes = r.notes.lock().unwrap_or_else(|e| e.into_inner());
                         history
                             .iter()
@@ -9915,6 +10154,44 @@ impl Host {
                             })
                             .collect()
                     });
+                    if markers.is_empty()
+                        && let Some((count, texts)) = contexts.get(at)
+                        && *count == p.BreadcrumbCount
+                    {
+                        markers = texts.clone();
+                    }
+                    if let Some(name) = (!p.pCommandListDebugNameW.is_null())
+                        .then(|| p.pCommandListDebugNameW.to_string().unwrap_or_default())
+                        .filter(|n| !n.is_empty())
+                    {
+                        text.push_str(&format!(" ({name})"));
+                        let set = history.iter().filter(|op| **op == D3D12_AUTO_BREADCRUMB_OP_SETMARKER).count();
+                        let by_name = NOTES_BY_NAME.lock().unwrap_or_else(|e| e.into_inner());
+                        // The newest close whose notes are as many as the list's markers.
+                        let notes = by_name
+                            .get(&name)
+                            .and_then(|kept| kept.iter().rev().find(|n| n.len() == set && set > 0));
+                        if markers.is_empty()
+                            && let Some(notes) = notes
+                        {
+                            markers = history
+                                .iter()
+                                .enumerate()
+                                .filter(|(_, op)| **op == D3D12_AUTO_BREADCRUMB_OP_SETMARKER)
+                                .zip(notes.iter())
+                                .map(|((at, _), (note, _))| (at as u32, note.clone()))
+                                .collect();
+                            text.push_str(&format!(", {} notes", notes.len()));
+                        } else if markers.is_empty() {
+                            let lens: Vec<usize> = by_name.get(&name).map_or_else(Vec::new, |k| k.iter().map(Vec::len).collect());
+                            let ops: Vec<u32> = history.iter().map(|op| op.0 as u32).collect();
+                            text.push_str(&format!(", {set} markers; notes of its last closes {lens:?}; its ops {ops:?}"));
+                        }
+                    }
+                    if markers.is_empty() {
+                        let contexts_here = contexts.get(at).map_or(0, |c| c.1.len());
+                        text.push_str(&format!(", no marker texts (runtime contexts {contexts_here})"));
+                    }
                     if done > 0 {
                         text.push_str(&in_flight(history, &markers, done as usize));
                     } else if let Some(r) = run {
@@ -10137,8 +10414,26 @@ impl HostList {
     }
 
     pub(crate) fn close(&self) {
+        // With device-removed data: the list named for this host list, and its notes kept by
+        // that name for the report ([`Host::removal_data`]), which finds the runtime's lists
+        // by name (their objects did not match ours on an RX 5700).
+        if dred_on() {
+            let name = format!("host list {:x}", std::ptr::from_ref(self) as usize);
+            // SAFETY: our list; the name is copied.
+            let _ = unsafe { self.list.SetName(&windows::core::HSTRING::from(name.as_str())) };
+            let notes = self.notes.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            // A few closes kept: the list may be recorded again before the GPU is done with
+            // an earlier submission of it.
+            let mut by_name = NOTES_BY_NAME.lock().unwrap_or_else(|e| e.into_inner());
+            let kept = by_name.entry(name).or_default();
+            kept.push(notes);
+            if kept.len() > 8 {
+                kept.remove(0);
+            }
+        }
         crate::query::close(self);
         self.card_budget_out();
+        crate::mesh_expansion::close(self);
         // The fills held for the close (`crate::fillclose`), on the thread
         // that closes the list.
         self.deferred().at_close.run(true);
@@ -10232,6 +10527,8 @@ impl HostList {
     fn clear(&self) {
         self._alive.used();
         self.id.store(fresh_id(), Ordering::Relaxed);
+        // (a recording closed gave it back already: `crate::mesh_expansion::close`)
+        *self.mesh_slot.lock().unwrap_or_else(|e| e.into_inner()) = None;
         {
             let mut deferred = self.deferred();
             deferred.clear();
@@ -12823,6 +13120,7 @@ impl Meter {
             );
         }
         late_line(frames);
+        crate::mesh_expansion::line(frames);
         #[cfg(feature = "diagnostics")]
         crate::queues::line(frames);
         #[cfg(feature = "diagnostics")]
@@ -13691,6 +13989,7 @@ impl Host {
             let mut data = std::ptr::null_mut();
             // SAFETY: a live buffer in memory the CPU maps, mapped whole.
             if unsafe { buffer.Map(0, None, Some(&mut data)) }.is_ok() {
+                note_buffer("shared scratch", &buffer, size);
                 return Some((buffer, data.cast()));
             }
         }
@@ -13972,7 +14271,13 @@ impl Host {
         // SAFETY: a plain buffer, with a live heap for a placed allocation.
         let made = unsafe {
             if let Some((heap, offset)) = placement {
-                device.CreatePlacedResource2(heap, offset, &desc, D3D12_BARRIER_LAYOUT_UNDEFINED, None, None, &mut buffer)
+                device.CreatePlacedResource2(heap, offset, &desc, D3D12_BARRIER_LAYOUT_UNDEFINED, None, None, &mut buffer).map(
+                    |()| {
+                        if let Some(buffer) = &buffer {
+                            note_buffer("title memory's copy, placed", buffer, size);
+                        }
+                    },
+                )
             } else {
                 crate::made::at("card buffer", size);
                 MADE[4].fetch_add(1, Ordering::Relaxed);
@@ -14065,7 +14370,11 @@ impl Host {
         let made =
             unsafe { self.device.CreatePlacedResource(heap, from, &desc, D3D12_RESOURCE_STATE_COMMON, None, &mut buffer) };
         match made {
-            Ok(()) => buffer,
+            Ok(()) => buffer.inspect(|b| {
+                if from != 0 {
+                    note_buffer("unordered access, placed further in a heap of its own", b, size);
+                }
+            }),
             Err(e) => {
                 tracing::warn!(error = %e, from, size, "host buffers: no unordered-access buffer placed in its heap");
                 None

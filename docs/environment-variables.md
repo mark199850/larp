@@ -19,6 +19,8 @@
 
 Set these in `Larp\bin\launch.ps1` (or in your shell before running `larp.exe run`):
 
+Or put them in `Larp\larp-env.txt` (beside `options.ini`), one `LARP_NAME=value` a line: larp reads it at start, before anything else, and lists each line it applied at the top of `play.log`. A line there wins over the environment.
+
 ### Input, Mouse & DualSense
 | Variable | Values | Default | Description |
 |---|---|---|---|
@@ -84,6 +86,16 @@ Set these in `Larp\bin\launch.ps1` (or in your shell before running `larp.exe ru
 | `LARP_NO_ADVISOR` | `0`, `1` | `0` | Silences startup NVIDIA shader heap and XMP/EXPO RAM speed warnings. |
 | `LARP_D3D12_DEBUG` | `0`, `1` | `0` | Enables the Windows D3D12 debug layer (requires Graphics Tools optional feature). |
 | `LARP_D3D12_DRED` | set / unset | unset | Device-removed data: on a device removal the log names the command each list stopped at and the faulting GPU address. Small CPU cost. |
+| `LARP_RAY_QUERIES` | `0` | unset (on where the GPU has ray-tracing tier 1.1) | `0` translates the title's rays to find nothing, as on a GPU without inline ray queries (AMD RX 5000 / RDNA 1 always runs this way): no ray-traced shadows, reflections or bounce light, and replacement shaders that trace are not used. For comparing, or bisecting a ray-tracing fault. Changes the shader cache key (first start recompiles). |
+| `LARP_RT_WALKS` | `1`, `0` | unset | On a GPU without inline ray queries (AMD RX 5000 / RDNA 1): unset, the title's ray-traced passes that the translator would give ray queries are not run (their dispatches are dropped; they hung RDNA 1 at the start of gameplay), and other passes that walk the title's structures run with their rays finding nothing. `1` runs all of them; `0` drops the others too (every program that reads title memory by address). For bisecting a device hang. |
+| `LARP_PASSED_BARY` | `0`, `1` | `0` | `1` makes pixel shaders read barycentrics (and single vertices' attributes) from a geometry stage of larp's, for GPUs that report no pixel-shader barycentrics (AMD RX 5000 / RDNA 1). Off by default: on an RX 5700 under Windows the GPU faulted within seconds of gameplay with it on; without it those pipelines are refused (objects missing). Changes the shader cache key. |
+| `LARP_BARY_FLAT` | `1` | unset | With passed barycentrics: a pixel shader that reads one vertex's attribute (`GetAttributeAtVertex`) gets the provoking vertex's value instead of being refused. Changes the shader cache key. |
+| `LARP_RDNA1_HANGS` | `1` | unset | Keeps shaders `24abbd85477b8da6` and `f22a76fcb967ee59` on AMD RDNA 1, which are skipped there by default because they hang the GPU at the intro's sunset cut. |
+| `LARP_MESH_EXPANSION` | `0` | unset (on where the GPU has no mesh shaders, e.g. AMD RX 5000 / RDNA 1) | `0` refuses mesh pipelines on such GPUs as before (their draws are dropped) instead of running each as a compute pass that writes its triangles to a buffer and a draw that reads them. |
+| `LARP_MESH_EXPANSION_MB` | `8`-`2048` | `128` | Size of the mesh expansion's buffers (split over two). Raise it if `play.log` says expanded mesh draws were dropped or emptied for want of room. |
+| `LARP_MESH_EXPANSION_PART` | `pass`, `direct` | unset | To bisect a GPU fault: `pass` runs only the expansion pass of each expanded mesh draw (nothing is drawn), `direct` drops indirect expanded draws. |
+| `LARP_MESH_COUNTS` | `1` | unset | Mesh expansion: honour the vertex and primitive counts a mesh program asks for at run time (culls primitives past them). Try it if expanded geometry shows long stretched triangles. |
+| `LARP_MESH_INDIRECT_MODE` | `0`, `1`, `2` | `0` | Mesh expansion: how an indirect mesh draw's group count is read (`0` x, y, z as given; `1` their product along x; `2` x alone). For testing missing or doubled geometry. |
 | `LARP_BYTE_VIEWS` | `0` | unset (on where supported) | `0` makes every buffer view by element instead of `ID3D12Device15::TryCreateShaderResourceView` byte-offset views. For bisecting `0x887A0005`. |
 | `LARP_SHADER_REPLACE` | `<folder>`, `0` | `bin\shader-replace` | Folder of replacement shaders; `0` runs every shader as translated (no folder needed). For bisecting `0x887A0005`. |
 | `LARP_FAST_HEAP_TABLES` | `0`/`off` to disable (takes effect on restart) | on | Fast-path `(list.id(), heaps)` cache check in `draw::State::heap_buffers` and `view_shifts`. |
