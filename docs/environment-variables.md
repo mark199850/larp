@@ -19,6 +19,8 @@
 
 Set these in `Larp\bin\launch.ps1` (or in your shell before running `larp.exe run`):
 
+Or put them in `Larp\larp-env.txt` (beside `options.ini`), one `LARP_NAME=value` a line: larp reads it at start, before anything else, and lists each line it applied at the top of `play.log`. A line there wins over the environment.
+
 ### Input, Mouse & DualSense
 | Variable | Values | Default | Description |
 |---|---|---|---|

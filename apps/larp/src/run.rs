@@ -601,6 +601,35 @@ mod prompt_style_tests {
     }
 }
 
+/// `larp-env.txt` in the Larp folder (beside `options.ini`) or beside `larp.exe`: one
+/// `LARP_NAME=value` a line (a leading `set ` or `$env:`, quotes and `#` comments allowed),
+/// each set in larp's environment before anything reads it. For switches the launcher would
+/// otherwise have to carry (a `set` typed before `series-s.cmd` did not reach larp on one
+/// Windows 10 setup, 2026-12-06). A line here wins over the environment; each is said in
+/// the log's header.
+pub fn env_file() {
+    let Ok(exe) = std::env::current_exe() else { return };
+    let bin = exe.parent().unwrap_or(Path::new("."));
+    let root = bin.parent().unwrap_or(bin);
+    for dir in [root, bin] {
+        let path = dir.join("larp-env.txt");
+        let Ok(text) = std::fs::read_to_string(&path) else { continue };
+        for line in text.lines() {
+            let line = line.split('#').next().unwrap_or("").trim();
+            let line = line.strip_prefix("set ").or_else(|| line.strip_prefix("$env:")).unwrap_or(line).trim();
+            let Some((name, value)) = line.split_once('=') else { continue };
+            let name = name.trim();
+            let value = value.trim().trim_matches(|c| c == '\'' || c == '"').trim();
+            if !name.starts_with("LARP_") || name.contains(char::is_whitespace) {
+                continue;
+            }
+            // SAFETY: at the start, before any thread of ours reads the environment.
+            unsafe { std::env::set_var(name, value) };
+            println!("settings       {}: {name}={value}", path.display());
+        }
+    }
+}
+
 /// The start options chosen in the settings menu (its own file beside the
 /// title's settings file, `larp_hle::settings`): each variable the
 /// environment does not set is set from it, each budget the command line
