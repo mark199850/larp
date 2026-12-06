@@ -1267,12 +1267,26 @@ pub(crate) fn log_removal_context() {
         Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
         Err(std::sync::TryLockError::WouldBlock) => {
             tracing::error!("device removal: the line of flights sent ahead was held by another thread; its flights are not said");
+            if dred_on()
+                && let Some(host) = host()
+            {
+                tracing::error!("device removal, device-removed data{}", host.removal_data(&[]));
+            }
             return;
         }
     };
     let flights = flights_of(&line);
     if !flights.is_empty() {
         say_flights(&flights, "in the line at the removal", 0, true);
+    }
+    // With `LARP_D3D12_DRED`: the faulting address and where each list stopped, whichever
+    // path met the removal first (a list that failed to reset says no more than that).
+    if dred_on()
+        && let Some(host) = host()
+    {
+        let runs: Vec<&HostList> =
+            flights.iter().flat_map(|f| f.order.iter().map(|&i| f.lists[i].host())).collect();
+        tracing::error!("device removal, device-removed data{}{}", host.removal_data(&runs), last_notes(&runs));
     }
 }
 
